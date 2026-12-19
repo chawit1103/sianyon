@@ -1,0 +1,4921 @@
+// Main Game Engine for "เซียนโยน — ขี้เกียจเดินไปทิ้ง"
+// Rendering: PixiJS v8 (WebGL/WebGPU) with hand-drawn art baked into textures.
+// Falls back to plain Canvas2D if Pixi/WebGL is unavailable (or with ?renderer=canvas).
+(async () => {
+  const WORLD_W = 1200;
+  const WORLD_H = 650;
+  const GROUND_Y = 555;
+  const PROGRESS_KEY = 'zian_yon_progress_v2';
+  const UNLOCK_ALL = /[?&]unlock=1/.test(location.search);
+
+  let canvas = document.getElementById('gameCanvas');
+  let ctx = null;
+  let PX = null; // Pixi renderer state (null = Canvas2D fallback)
+  let bakingStatic = false; // true while baking the static background into a texture
+
+  if (window.PIXI && !/[?&]renderer=canvas/.test(location.search)) {
+    try {
+      const app = new PIXI.Application();
+      await app.init({
+        resizeTo: canvas.parentElement,
+        backgroundColor: 0x1b1d24,
+        antialias: true,
+        resolution: Math.min(window.devicePixelRatio || 1, 2),
+        autoDensity: true,
+        autoStart: false,
+        preference: 'webgl',
+      });
+      app.ticker.stop();
+      const pc = app.canvas;
+      pc.id = 'gameCanvas';
+      canvas.replaceWith(pc);
+      canvas = pc;
+      PX = { app };
+    } catch (e) {
+      console.warn('[เซียนโยน] PixiJS init failed, using Canvas2D fallback', e);
+      PX = null;
+    }
+  }
+  const mainCtx = PX ? null : canvas.getContext('2d');
+  ctx = mainCtx;
+  document.body.classList.toggle('renderer-pixi', !!PX);
+
+  // DOM refs
+  const angleSlider = document.getElementById('angleSlider');
+  const powerSlider = document.getElementById('powerSlider');
+  const angleVal = document.getElementById('angleVal');
+  const powerVal = document.getElementById('powerVal');
+  const btnGo = document.getElementById('btnGo');
+  const levelBadge = document.getElementById('levelBadge');
+  const levelTitle = document.getElementById('levelTitle');
+  const energyLabel = document.getElementById('energyLabel');
+  const energyFill = document.getElementById('energyFill');
+  const energyText = document.getElementById('energyText');
+  const projIcon = document.getElementById('projIcon');
+  const projName = document.getElementById('projName');
+  const hintChip = document.getElementById('hintChip');
+  const toastBanner = document.getElementById('toastBanner');
+  const titleOverlay = document.getElementById('titleOverlay');
+  const levelsModal = document.getElementById('levelsModal');
+  const levelsGrid = document.getElementById('levelsGrid');
+  const resultModal = document.getElementById('resultModal');
+
+  // Progress (stars per level id)
+  let progress = loadProgress();
+  function loadProgress() {
+    try { return JSON.parse(localStorage.getItem(PROGRESS_KEY) || '{}'); } catch (_) { return {}; }
+  }
+  function saveProgress() {
+    try { localStorage.setItem(PROGRESS_KEY, JSON.stringify(progress)); } catch (_) {}
+  }
+  // A level opens when the previous main level (or its unlockAfter level) has at least 1 star
+  function isUnlocked(i) {
+    if (UNLOCK_ALL || i === 0) return true;
+    const lv = LEVELS[i];
+    if (lv.unlockAfter) return (progress[lv.unlockAfter] || 0) > 0;
+    for (let k = i - 1; k >= 0; k--) {
+      if (!LEVELS[k].unlockAfter) return (progress[LEVELS[k].id] || 0) > 0;
+    }
+    return true;
+  }
+  function firstUnfinishedIdx() {
+    for (let i = 0; i < LEVELS.length; i++) {
+      if (isUnlocked(i) && !progress[LEVELS[i].id] && !LEVELS[i].unlockAfter) return i;
+    }
+    return 0;
+  }
+  function nextMainIdx(i) {
+    for (let k = i + 1; k < LEVELS.length; k++) if (!LEVELS[k].unlockAfter) return k;
+    return -1;
+  }
+
+  // Transform state (world -> canvas css px)
+  let viewScale = 1, viewOffsetX = 0, viewOffsetY = 0;
+
+  // Game state
+  let currentLevelIdx = 0;
+  let level = LEVELS[0];
+  let time = 0;
+  let angleDeg = 42;
+  let powerPct = 64;
+  let showLongAim = false;
+  let playingStarted = false;
+  let phase = 'aim'; // 'aim' | 'flying' | 'streaming' | 'scold' | 'ended'
+  let energyLeft = 4;
+  let throwsUsed = 0;
+  let coinsCollected = 0;
+  let nearMissAwarded = false;
+  let playerEmotion = 'normal';
+  let momEmotion = 'normal';
+  let slowMoTimer = 0;
+  let shakeMag = 0;
+  let toastTimer = 0;
+
+  // Entities
+  let projectile = null;
+  let ghostTrail = [];
+  let currentTrail = [];
+  let coins = [];
+  let particles = [];
+  let confetti = [];
+  let windLeaves = [];
+  let streamParticles = [];
+  let streamHits = 0;
+  let streamTimer = 0;
+  let targetX = 900;
+  let targetDir = 1;
+  let sleeperAwake = false;
+  // Undress-then-throw sequence levels
+  let seqIdx = 0, seqLanded = 0;
+  let outfit = null; // {shirt, pants, socks, undies, towel}
+  let undress = null; // {item, t, dur}
+  let floorPile = []; // clothes that missed
+  let basketPile = []; // clothes that landed
+  // Pee levels
+  let messCount = 0, puddles = [], walkerState = null, streamEnded = false, zipped = false, walkerHitToast = 0;
+  let tutorialSeen = false;
+  let releaseKick = 0; // player squash after release
+  let throwPoseT = 0, shockPoseT = 0, catSwipeT = 0, heroRunT = 0;
+  let closeCallT = 0; // camera focus timer
+
+  // Obstacles runtime
+  let currentWindX = 0;
+  let fanAngle = -90;
+  let catState = { y: 515, jumping: false, alertTimer: 0, swatted: false, lastPhase: 0 };
+  let birdState = { x: -80, y: 240, dir: 1, hit: false, poopY: null, poopX: 0 };
+  let momState = { x: 1320, state: 'hidden', timer: 0, slipper: null, lastStepTime: 0, caught: false };
+
+  // Drag aiming
+  let isDragging = false;
+
+  // Character Studio
+  const studio = CharacterStudio.initStudioUI(() => {
+    showToast('บันทึกหน้าตัวละครแล้ว! 😎', 'good', 1.6);
+  });
+
+  // Resize canvas with DPR
+  function resizeCanvas() {
+    const rect = canvas.parentElement.getBoundingClientRect();
+    if (PX) {
+      PX.app.renderer.resize(Math.max(1, rect.width), Math.max(1, rect.height));
+    } else {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+      canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    const sx = rect.width / WORLD_W;
+    const sy = rect.height / WORLD_H;
+    viewScale = Math.min(sx, sy);
+    viewOffsetX = (rect.width - WORLD_W * viewScale) / 2;
+    viewOffsetY = (rect.height - WORLD_H * viewScale) / 2;
+  }
+  window.addEventListener('resize', resizeCanvas);
+  resizeCanvas();
+
+  function toWorld(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: (clientX - rect.left - viewOffsetX) / viewScale,
+      y: (clientY - rect.top - viewOffsetY) / viewScale,
+    };
+  }
+
+  function showToast(text, kind = '', dur = 1.8) {
+    toastBanner.textContent = text;
+    toastBanner.className = 'toast-banner' + (kind ? ' ' + kind : '');
+    toastTimer = dur;
+  }
+
+  function playerBaseY() { return level.playerGround || GROUND_Y; }
+  // Item picture (art pack) or emoji fallback, centered at the current origin. Returns true if art was used.
+  function drawItemIcon(g, type, size, halo = false) {
+    const id = Art.ITEMS[type];
+    const im = id ? Art.get(id) : null;
+    if (im) {
+      const k = size / Math.max(im.naturalWidth, im.naturalHeight);
+      g.drawImage(im, -im.naturalWidth * k / 2, -im.naturalHeight * k / 2, im.naturalWidth * k, im.naturalHeight * k);
+      return true;
+    }
+    const pType = PROJECTILE_TYPES[type] || {};
+    if (halo) {
+      g.fillStyle = 'rgba(255,255,255,0.8)';
+      g.beginPath(); g.arc(0, 0, size * 0.5 + 4, 0, Math.PI * 2); g.fill();
+    }
+    g.font = `${Math.round(size * 0.86)}px serif`;
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.fillText(pType.icon || '', 0, 2);
+    return false;
+  }
+  function curProjType() {
+    return level.sequence ? level.sequence[Math.min(seqIdx, level.sequence.length - 1)] : level.projectile;
+  }
+  function momDisplayName() {
+    return (level.mom && level.mom.name) || CharacterStudio.get('mom').name;
+  }
+  function getHandPos() {
+    if (level.mode === 'stream') return { x: level.playerX + 22, y: playerBaseY() - 62 };
+    return { x: level.playerX + 28, y: playerBaseY() - 102 };
+  }
+
+  function loadLevel(idx, keepGhost = false) {
+    currentLevelIdx = Math.max(0, Math.min(LEVELS.length - 1, idx));
+    level = LEVELS[currentLevelIdx];
+    phase = 'aim';
+    energyLeft = level.energy;
+    throwsUsed = 0;
+    coinsCollected = 0;
+    nearMissAwarded = false;
+    playerEmotion = 'normal';
+    momEmotion = 'normal';
+    slowMoTimer = 0;
+    shakeMag = 0;
+
+    angleDeg = level.defaultAngle;
+    powerPct = level.defaultPower;
+    angleSlider.value = angleDeg;
+    powerSlider.value = powerPct;
+    syncSliderLabels();
+
+    projectile = null;
+    if (!keepGhost) ghostTrail = [];
+    currentTrail = [];
+    streamParticles = [];
+    streamHits = 0;
+    streamTimer = 0;
+    particles = [];
+    confetti = [];
+
+    targetX = level.target.x;
+    sleeperAwake = false;
+    seqIdx = 0; seqLanded = 0; floorPile = []; basketPile = []; undress = null;
+    outfit = level.sequence ? {
+      shirt: level.sequence.includes('shirt'),
+      pants: level.sequence.includes('pants'),
+      socks: Math.max(level.sequence.filter(x => x === 'sock').length, level.sequence.includes('shirt') ? 2 : 0),
+      undies: level.sequence.includes('undies') || level.sequence.includes('pants'),
+      towel: false,
+    } : null;
+    messCount = 0; puddles = []; streamEnded = false; zipped = false; walkerHitToast = 0;
+    walkerState = level.walker ? { x: level.walker.minX, dir: 1 } : null;
+    targetDir = 1;
+    coins = (level.coins || []).map(c => ({ x: c.x, y: c.y, taken: false }));
+
+    // Reset obstacles
+    catState = { y: level.cat ? level.cat.baseY : GROUND_Y - 40, jumping: false, swatted: false, warned: false };
+    birdState = { x: -70, y: level.bird ? level.bird.y : 220, dir: 1, hit: false, poopY: null, poopX: 0 };
+    momState = { x: WORLD_W + 110, state: 'hidden', timer: 0, slipper: null, lastStepTime: 0, caught: false };
+
+    // Init wind leaves
+    windLeaves = Array.from({ length: 12 }, () => ({
+      x: Math.random() * WORLD_W,
+      y: 70 + Math.random() * (GROUND_Y - 140),
+      size: 6 + Math.random() * 6,
+      speedMul: 0.7 + Math.random() * 0.7,
+      rot: Math.random() * Math.PI * 2,
+    }));
+
+    // Update UI
+    const w = (typeof WORLDS !== 'undefined' && WORLDS.find(x => x.id === level.world)) || null;
+    levelBadge.textContent = `ด่าน ${currentLevelIdx + 1} / ${LEVELS.length}`;
+    const wi = document.getElementById('worldIco');
+    if (wi) wi.src = WORLD_ICONS[level.world] || WORLD_ICONS[1];
+    levelTitle.textContent = level.title;
+    const pType = PROJECTILE_TYPES[curProjType()];
+    setItemIcon(projIcon, curProjType());
+    projName.textContent = pType.name;
+    hintChip.textContent = level.hint;
+    btnGo.textContent = 'GO';
+    btnGo.classList.remove('stop');
+    btnGo.disabled = false;
+    resultModal.classList.add('hidden');
+    updateEnergyUI();
+    updateProjChip();
+    Art.loadMany(Art.sceneIds(level.scene));
+    const nxt = LEVELS[currentLevelIdx + 1];
+    if (nxt) setTimeout(() => Art.loadMany(Art.sceneIds(nxt.scene)), 1500);
+    if (level.sequence) startUndress();
+    if (playingStarted) {
+      showToast('💡 ' + level.hint, '', 3.4);
+      SoundFX.startMusic(songForLevel(level));
+    }
+    closeCallT = 0;
+    if (PX) pixiOnLevelLoad();
+  }
+
+  const WORLD_ICONS = {
+    1: 'assets/Art/web/ui-home.png', 2: 'assets/Art/web/ui-storm.png',
+    3: 'assets/Art/web/ui-scooter.png', 4: 'assets/Art/web/ui-bonus.png',
+  };
+  const STAR_IMG = '<img class="star-ico" src="assets/Art/web/ui-star.png" alt="★" />';
+  const EMPTY_IMG = '<img class="star-ico" src="assets/Art/web/ui-empty.png" alt="☆" />';
+  function starsHtml(n) { return STAR_IMG.repeat(n) + EMPTY_IMG.repeat(3 - n); }
+
+  function songForLevel(lv) {
+    return { 1: 'home', 2: 'chaos', 3: 'outside', 4: 'bonus' }[lv.world] || 'home';
+  }
+
+  function syncSliderLabels() {
+    angleVal.textContent = `${Math.round(angleDeg)}°`;
+    powerVal.textContent = `${Math.round(powerPct)}%`;
+  }
+
+  function updateEnergyUI() {
+    if (level.mode === 'stream') {
+      energyLabel.textContent = 'กระเพาะปัสสาวะ';
+      const pct = Math.max(0, Math.min(100, energyLeft));
+      energyFill.style.width = `${pct}%`;
+      energyText.textContent = `${Math.round(pct)}%`;
+    } else {
+      energyLabel.textContent = level.sequence ? 'เสื้อผ้าในมือ' : 'พลังขี้เกียจ';
+      const pct = (energyLeft / level.energy) * 100;
+      energyFill.style.width = `${Math.max(0, pct)}%`;
+      energyText.textContent = `${energyLeft}/${level.energy}`;
+    }
+  }
+
+  function launchVelocity() {
+    const pType = PROJECTILE_TYPES[curProjType()];
+    const rad = (angleDeg * Math.PI) / 180;
+    const speed = (powerPct / 100) * pType.maxSpeed;
+    return {
+      vx: Math.cos(rad) * speed,
+      vy: -Math.sin(rad) * speed,
+    };
+  }
+
+  function startAction() {
+    if (phase === 'ended' || phase === 'scold') return;
+
+    if (level.mode === 'stream') {
+      if (phase === 'streaming') stopStream();
+      else startStream();
+      return;
+    }
+
+    if (phase !== 'aim' || energyLeft <= 0) return;
+
+    SoundFX.throw();
+    const hand = getHandPos();
+    const v = launchVelocity();
+    const pType = PROJECTILE_TYPES[curProjType()];
+    projectile = {
+      type: curProjType(),
+      x: hand.x,
+      y: hand.y,
+      vx: v.vx,
+      vy: v.vy,
+      rot: 0,
+      vrot: pType.spin * (Math.random() > 0.5 ? 1 : -1),
+      bounces: 0,
+      life: 0,
+    };
+    currentTrail = [{ x: hand.x, y: hand.y }];
+    energyLeft--;
+    throwsUsed++;
+    throwPoseT = 0.38;
+    updateEnergyUI();
+    phase = 'flying';
+    btnGo.disabled = true;
+    playerEmotion = 'normal';
+  }
+
+  function addPuddle(x, y) {
+    const yy = y >= GROUND_Y - 1 ? GROUND_Y + 4 : y;
+    for (const p of puddles) {
+      if (Math.abs(p.x - x) < 26 && Math.abs(p.y - yy) < 8) { p.r = Math.min(46, p.r + 1.2); return; }
+    }
+    if (puddles.length < 60) puddles.push({ x, y: yy, r: 8 });
+  }
+
+  function fxEvent(kind, x, y) {
+    if (PX && PX.onFx) PX.onFx(kind, x, y);
+  }
+
+  // ---------- Undress → throw sequence ----------
+  const UNDRESS_INFO = {
+    shirt: { dur: 0.95, toast: '👕 ถอดเสื้อ... (ดึงข้ามหัว)' },
+    pants: { dur: 1.1, toast: '👖 ถอดกางเกง... (กระโดดขาเดียว)' },
+    sock: { dur: 0.8, toast: '🧦 ก้มถอดถุงเท้า...' },
+    undies: { dur: 1.4, toast: '🩲 นุ่งผ้าเช็ดตัวก่อน แล้วค่อยถอด...' },
+  };
+  function updateProjChip() {
+    const pType = PROJECTILE_TYPES[curProjType()];
+    setItemIcon(projIcon, curProjType());
+    projName.textContent = level.sequence
+      ? `${pType.name} (${Math.min(seqIdx + 1, level.sequence.length)}/${level.sequence.length})`
+      : pType.name;
+  }
+  // Item icon in the HUD chip: the art icon when there is one (img), else the emoji
+  function setItemIcon(el, type) {
+    const id = Art.enabled() ? (Art.UI_ITEMS[type] || Art.ITEMS[type]) : null;
+    if (id && Art.get(id)) {
+      el.innerHTML = `<img class="chip-ico" src="${Art.url(id)}" alt="" />`;
+    } else {
+      el.textContent = PROJECTILE_TYPES[type].icon;
+      if (id) Art.load(id).then(ok => { if (ok && Art.enabled() && curProjType() === type) setItemIcon(el, type); });
+    }
+  }
+  function startUndress() {
+    const item = curProjType();
+    const info = UNDRESS_INFO[item] || { dur: 0.7, toast: '' };
+    undress = { item, t: 0, dur: info.dur };
+    phase = 'undress';
+    btnGo.disabled = true;
+    // the garment leaves the body as soon as the animation starts
+    if (item === 'shirt') outfit.shirt = false;
+    if (item === 'pants') outfit.pants = false;
+    if (item === 'sock') outfit.socks = Math.max(0, outfit.socks - 1);
+    if (playingStarted && info.toast && seqIdx > 0) showToast(info.toast, '', 1.1);
+    SoundFX.rustle(item);
+    updateProjChip();
+  }
+  function updateUndress(dt) {
+    if (!undress) return;
+    undress.t += dt / undress.dur;
+    if (undress.item === 'undies') {
+      if (undress.t > 0.05) outfit.towel = true;
+      if (undress.t > 0.4) outfit.undies = false;
+    }
+    if (undress.t >= 1) {
+      undress = null;
+      if (phase === 'undress') {
+        phase = 'aim';
+        btnGo.disabled = false;
+      }
+    }
+  }
+  function nextSeqItem() {
+    seqIdx++;
+    updateEnergyUI();
+    if (seqIdx >= level.sequence.length) { finishSequence(); return; }
+    startUndress();
+  }
+  function finishSequence() {
+    const len = level.sequence.length;
+    const need = level.need || len;
+    if (seqLanded >= need) {
+      triggerWin(seqLanded === len ? 'ลงครบทุกชิ้น! ขี้เกียจระดับเทพ' : `ลง ${seqLanded}/${len} ชิ้น ผ่านฉลุย!`);
+    } else {
+      triggerFail('🧺', 'เสื้อผ้ากองเต็มพื้น!', `ลงตะกร้าแค่ ${seqLanded}/${len} ชิ้น ต้องได้อย่างน้อย ${need} ชิ้น`);
+    }
+  }
+  function onTargetHit(msg) {
+    if (!level.sequence) { triggerWin(msg); return; }
+    seqLanded++;
+    basketPile.push(curProjType());
+    SoundFX.coin();
+    fxEvent('basket', targetX, level.target.y);
+    showToast(`✅ ลงตะกร้า! (${seqLanded}/${level.sequence.length})`, 'good', 1.0);
+    nextSeqItem();
+  }
+
+  function missShot(msg) {
+    shockPoseT = 0.9;
+    if (level.sequence) {
+      const lx = projectile ? Math.max(40, Math.min(WORLD_W - 40, projectile.x)) : level.playerX + 80;
+      floorPile.push({ type: projectile ? projectile.type : curProjType(), x: lx, rot: (Math.random() - 0.5) * 1.2 });
+      ghostTrail = [...currentTrail];
+      projectile = null;
+      playerEmotion = 'shock';
+      showToast('หล่นพื้น! (เดี๋ยวค่อยเก็บ... ไม่เก็บหรอก)', '', 1.2);
+      btnGo.disabled = false;
+      nextSeqItem();
+      return;
+    }
+    ghostTrail = [...currentTrail];
+    projectile = null;
+    if (energyLeft > 0) {
+      phase = 'aim';
+      btnGo.disabled = false;
+      playerEmotion = 'shock';
+      showToast(msg, '', 1.6);
+    } else {
+      triggerFail('😅', 'พลังขี้เกียจหมดแล้ว!', 'ลองปรับองศาหรือจังหวะใหม่อีกนิด');
+    }
+  }
+
+  function breakProjectile(msg) {
+    if (!projectile) return;
+    if (projectile.type === 'egg') { SoundFX.eggCrack(); fxEvent('egg', projectile.x, projectile.y); }
+    else SoundFX.splat();
+    spawnBurst(projectile.x, projectile.y, '#fde047', 14);
+    spawnBurst(projectile.x, projectile.y, '#fff', 10);
+    shakeMag = 8;
+    missShot('💥 ' + msg);
+  }
+
+  function triggerWin(customMsg = '') {
+    if (phase === 'ended') return;
+    phase = 'ended';
+    playerEmotion = 'win';
+    btnGo.disabled = true;
+    SoundFX.win();
+    spawnConfetti(targetX, level.target.y - 40, 55);
+    fxEvent('win', targetX, level.target.y);
+
+    let stars = 1;
+    if (level.sequence) {
+      const len = level.sequence.length, need = level.need || len;
+      stars = seqLanded >= len ? 3 : seqLanded > need ? 2 : 1;
+      if (coinsCollected >= 1 && stars < 3) stars++;
+    } else if (level.mode === 'stream') {
+      const tidy = level.maxMess ? messCount <= level.maxMess * 0.35 : true;
+      stars = energyLeft >= 30 && tidy ? 3 : energyLeft >= 10 || tidy ? 2 : 1;
+      if (coinsCollected >= 1 && stars < 3) stars++;
+    } else {
+      if (throwsUsed <= 1) stars = 3;
+      else if (throwsUsed <= 2) stars = 2;
+      if (coinsCollected >= 1 && stars < 3) stars = Math.min(3, stars + 1);
+    }
+
+    const prev = progress[level.id] || 0;
+    if (stars > prev) {
+      progress[level.id] = stars;
+      saveProgress();
+    }
+
+    const playerName = CharacterStudio.get('player').name;
+    const msgs = [
+      `${playerName} โยนโคตรแม่น ขี้เกียจอย่างมีระดับ!`,
+      `ลงเป๊ะ! ไม่ต้องลุกเดินให้เมื่อยขา`,
+      `ระดับตำนาน! ต่อไปไม่ต้องเดินไปทิ้งแล้ว`,
+    ];
+
+    setTimeout(() => {
+      document.getElementById('resultEmoji').textContent = '🎉';
+      document.getElementById('resultTitle').textContent = customMsg || 'ลงเป้าสวยงาม!';
+      document.getElementById('resultMessage').textContent = msgs[Math.floor(Math.random() * msgs.length)];
+      document.getElementById('resultStars').innerHTML = starsHtml(stars);
+      document.getElementById('resultRibbon').className = 'result-ribbon good';
+      document.getElementById('resultStats').textContent =
+        level.mode === 'stream'
+          ? `ฉี่เหลือ ${Math.round(Math.max(0, energyLeft))}% • เลอะพื้น ${messCount} หยด • เหรียญ ${coinsCollected}/${coins.length}`
+          : level.sequence
+          ? `ลงตะกร้า ${seqLanded}/${level.sequence.length} ชิ้น • เหรียญ ${coinsCollected}/${coins.length}`
+          : `ใช้ไป ${throwsUsed} ครั้ง • เหรียญ ${coinsCollected}/${coins.length}`;
+      const nextBtn = document.getElementById('btnResultNext');
+      const chainIdx = LEVELS.findIndex(l => l.unlockAfter === level.id && l.world === level.world);
+      const nIdx = level.unlockAfter ? (chainIdx >= 0 ? chainIdx : firstUnfinishedIdx()) : nextMainIdx(currentLevelIdx);
+      nextBtn.dataset.target = nIdx;
+      nextBtn.style.display = nIdx >= 0 && nIdx !== currentLevelIdx ? 'inline-flex' : 'none';
+      const bonusIdx = LEVELS.findIndex(l => l.unlockAfter === level.id);
+      if (bonusIdx >= 0 && prev === 0 && !level.unlockAfter) { showToast('🚽 ปลดล็อกโลกพิเศษ "ยืนฉี่ทั่วไทย" แล้ว! ดูในเมนูด่าน', 'good', 3); SoundFX.unlock2(); }
+      resultModal.classList.remove('hidden');
+    }, PX ? 1350 : 550); // let the celebration play first
+  }
+
+  function triggerFail(emoji, title, msg) {
+    if (phase === 'ended') return;
+    phase = 'ended';
+    playerEmotion = 'shock';
+    btnGo.disabled = true;
+    SoundFX.fail();
+    fxEvent('fail', 0, 0);
+    setTimeout(() => {
+      document.getElementById('resultEmoji').textContent = emoji;
+      document.getElementById('resultTitle').textContent = title;
+      document.getElementById('resultMessage').textContent = msg;
+      document.getElementById('resultStars').innerHTML = starsHtml(0);
+      document.getElementById('resultRibbon').className = 'result-ribbon danger';
+      document.getElementById('resultStats').textContent = `ลองใหม่อีกครั้ง! รอบหน้าลงแน่นอน`;
+      document.getElementById('btnResultNext').style.display = 'none';
+      resultModal.classList.remove('hidden');
+    }, 620);
+  }
+
+  function triggerMomCaught() {
+    if (momState.caught || phase === 'ended') return;
+    momState.caught = true;
+    phase = 'scold';
+    momEmotion = 'angry';
+    playerEmotion = 'shock';
+    slowMoTimer = 0.65;
+    shakeMag = 14;
+    SoundFX.momScold();
+
+    const momName = momDisplayName();
+    showToast(level.mode === 'stream' ? `⚠️ ${momName}เห็นแล้ว!! อายจัง!` : `⚠️ ${momName}เห็นแล้ว!! เตรียมรับรองเท้าแตะ!`, 'danger', 2.2);
+
+    // Launch flying slipper from Mom straight to Player!
+    momState.slipper = {
+      x: momState.x - 40,
+      y: GROUND_Y - 115,
+      tx: level.playerX + 6,
+      ty: GROUND_Y - 132,
+      t: 0,
+    };
+  }
+
+  function spawnConfetti(x, y, count) {
+    const colors = ['#facc15', '#ef4444', '#22c55e', '#38bdf8', '#a855f7', '#fb923c'];
+    for (let i = 0; i < count; i++) {
+      const ang = -Math.PI * 0.15 - Math.random() * Math.PI * 0.7;
+      const spd = 220 + Math.random() * 380;
+      confetti.push({
+        x, y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 60,
+        color: colors[i % colors.length],
+        size: 6 + Math.random() * 7,
+        rot: Math.random() * 6,
+        vrot: (Math.random() - 0.5) * 12,
+        life: 1.6 + Math.random() * 0.8,
+      });
+    }
+  }
+
+  function spawnBurst(x, y, color, count = 10) {
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const s = 60 + Math.random() * 190;
+      particles.push({
+        x, y,
+        vx: Math.cos(a) * s,
+        vy: Math.sin(a) * s - 40,
+        color,
+        r: 4 + Math.random() * 5,
+        life: 0.45 + Math.random() * 0.25,
+      });
+    }
+  }
+
+  function getFanForceAt(x, y) {
+    if (!level.fan) return { fx: 0, fy: 0 };
+    const f = level.fan;
+    const dx = x - f.x;
+    const dy = y - (f.y - 68);
+    const dist = Math.hypot(dx, dy);
+    if (dist > f.range || dist < 10) return { fx: 0, fy: 0 };
+    const rad = (fanAngle * Math.PI) / 180;
+    const fxDir = Math.cos(rad), fyDir = Math.sin(rad);
+    const dot = (dx * fxDir + dy * fyDir) / dist;
+    if (dot < 0.76) return { fx: 0, fy: 0 }; // cone check
+    const strength = (1 - dist / f.range) * f.power;
+    return { fx: fxDir * strength, fy: fyDir * strength };
+  }
+
+  function update(rawDt) {
+    const dt = Math.min(rawDt, 0.05) * (slowMoTimer > 0 ? 0.35 : 1);
+    if (slowMoTimer > 0) slowMoTimer -= rawDt;
+    if (shakeMag > 0) shakeMag = Math.max(0, shakeMag - rawDt * 35);
+    if (toastTimer > 0) {
+      toastTimer -= rawDt;
+      if (toastTimer <= 0) toastBanner.classList.add('hidden');
+    }
+    time += dt;
+    if (closeCallT > 0) closeCallT -= rawDt;
+    if (rimFlashT > 0) rimFlashT -= rawDt;
+    if (canopySagT > 0) canopySagT -= rawDt;
+    if (throwPoseT > 0) throwPoseT -= rawDt;
+    heroRunT = phase === 'ended' && momState.caught ? heroRunT + rawDt : 0;
+    if (shockPoseT > 0) shockPoseT -= rawDt;
+    if (catSwipeT > 0) catSwipeT -= rawDt;
+    if (releaseKick > 0) releaseKick = Math.max(0, releaseKick - rawDt * 4);
+
+    // Ambient sounds & music tension
+    if (playingStarted && phase !== 'ended') {
+      if (level.sleeper && (level.sleeper.kind || 'dad') === 'dad' && !sleeperAwake) SoundFX.snore();
+      if (level.target.moving && level.target.y > GROUND_Y - 80) SoundFX.roombaBeep();
+    }
+    {
+      let tension = 0;
+      if (level.mom && phase !== 'ended') tension = momState.state === 'watching' ? 1 : momState.state === 'warning' ? 0.6 : 0;
+      if (closeCallT > 0) tension = Math.max(tension, 0.5);
+      SoundFX.setTension(tension);
+    }
+
+    // Wind calculation
+    if (level.wind) {
+      const gust = level.wind.gust ? Math.sin(time * (level.wind.freq || 1)) * level.wind.gust : 0;
+      currentWindX = (level.wind.base || 0) + gust;
+    } else {
+      currentWindX = 0;
+    }
+
+    // Wind leaves
+    for (const leaf of windLeaves) {
+      const vx = (currentWindX * 0.9 || 20) * leaf.speedMul;
+      leaf.x += vx * dt;
+      leaf.y += Math.sin(time * 2 + leaf.rot) * 18 * dt;
+      leaf.rot += dt * (currentWindX * 0.02 || 0.8);
+      if (leaf.x > WORLD_W + 30) leaf.x = -25;
+      if (leaf.x < -30) leaf.x = WORLD_W + 25;
+    }
+
+    // Moving target (Roomba)
+    if (level.target.moving && phase !== 'ended') {
+      const m = level.target.moving;
+      targetX += targetDir * m.speed * 65 * dt;
+      if (targetX > m.maxX) { targetX = m.maxX; targetDir = -1; }
+      if (targetX < m.minX) { targetX = m.minX; targetDir = 1; }
+    }
+
+    // Fan oscillation
+    if (level.fan) {
+      const f = level.fan;
+      const t = (Math.sin(time * f.speed) + 1) / 2;
+      fanAngle = f.minAngle + (f.maxAngle - f.minAngle) * t;
+    }
+
+    // Jumping Cat
+    if (level.cat) {
+      const c = level.cat;
+      const cycle = ((time + (c.phase || 0)) % c.period) / c.period;
+      if (cycle < 0.25) {
+        // Crouch telegraph
+        catState.y = c.baseY;
+        catState.jumping = false;
+        if (!catState.warned && playingStarted) {
+          catState.warned = true;
+        }
+      } else if (cycle < 0.72) {
+        // Jump arc
+        if (!catState.jumping && playingStarted && phase !== 'ended') {
+          SoundFX.meow();
+        }
+        catState.jumping = true;
+        const p = (cycle - 0.25) / 0.47;
+        catState.y = c.baseY - Math.sin(p * Math.PI) * c.jumpHeight;
+      } else {
+        catState.y = c.baseY;
+        catState.jumping = false;
+        catState.warned = false;
+      }
+    }
+
+    // Flying Bird
+    if (level.bird) {
+      const b = level.bird;
+      birdState.x += birdState.dir * b.speed * dt;
+      birdState.y = b.y + Math.sin(time * b.freq) * b.amp;
+      if (birdState.x > WORLD_W + 90) {
+        birdState.dir = -1;
+        birdState.hit = false;
+      } else if (birdState.x < -90) {
+        birdState.dir = 1;
+        birdState.hit = false;
+      }
+      if (birdState.poopY !== null) {
+        birdState.poopY += 380 * dt;
+        if (birdState.poopY > GROUND_Y - 110) {
+          spawnBurst(birdState.poopX, GROUND_Y - 110, '#f8fafc', 8);
+          birdState.poopY = null;
+        }
+      }
+    }
+
+    // Mom walking & watching cycle
+    if (level.mom) {
+      const m = level.mom;
+      if (phase !== 'scold' && phase !== 'ended') {
+        const cyc = time % m.cycleSec;
+        if (cyc < m.warnStart) {
+          momState.state = 'hidden';
+          momState.x = WORLD_W + 120;
+          momEmotion = 'normal';
+        } else if (cyc < m.watchStart) {
+          momState.state = 'warning';
+          const p = (cyc - m.warnStart) / (m.watchStart - m.warnStart);
+          momState.x = WORLD_W + 110 - p * 180;
+          if (playingStarted && time - momState.lastStepTime > 0.36) {
+            momState.lastStepTime = time;
+            SoundFX.momStep();
+          }
+        } else if (cyc < m.watchEnd) {
+          momState.state = 'watching';
+          momState.x = WORLD_W - 75;
+          momEmotion = 'angry';
+        } else {
+          momState.state = 'leaving';
+          const p = (cyc - m.watchEnd) / (m.cycleSec - m.watchEnd);
+          momState.x = WORLD_W - 75 + p * 200;
+          momEmotion = 'normal';
+        }
+
+        // If Mom sees airborne projectile!
+        if (momState.state === 'watching' && ((phase === 'flying' && projectile) || phase === 'streaming')) {
+          if (phase === 'streaming') stopStream();
+          triggerMomCaught();
+        }
+      }
+
+      // Slipper animation
+      if (momState.slipper) {
+        const s = momState.slipper;
+        s.t += rawDt * 2.2;
+        if (s.t >= 1) {
+          momState.slipper = null;
+          shakeMag = 20;
+          SoundFX.slap();
+          fxEvent('slap', level.playerX + 6, GROUND_Y - 132);
+          spawnBurst(level.playerX + 6, GROUND_Y - 132, '#ef4444', 18);
+          const momName = momDisplayName();
+          if (level.mode === 'stream') triggerFail('🧹', `${momName}จับได้!`, `ฉี่ไม่ยอมหยุดตอน${momName}เดินเข้ามา โดนไม้ถูพื้นฟาดเลย!`);
+          else triggerFail('🩴', `${momName}จับได้แล้ว!`, `โดนรองเท้าแตะของ${momName}บินใส่หน้าเต็มๆ!`);
+        }
+      }
+    }
+
+    // Undress animation
+    updateUndress(dt);
+
+    // Walking obstacle (e.g. buffalo)
+    if (level.walker && walkerState && phase !== 'ended') {
+      const wk = level.walker;
+      walkerState.x += walkerState.dir * wk.speed * dt;
+      if (walkerState.x > wk.maxX) { walkerState.x = wk.maxX; walkerState.dir = -1; }
+      if (walkerState.x < wk.minX) { walkerState.x = wk.minX; walkerState.dir = 1; }
+    }
+    if (walkerHitToast > 0) walkerHitToast -= dt;
+
+    // Pee stream
+    if (level.mode === 'stream' && phase === 'streaming') {
+      if (energyLeft > 0) {
+        energyLeft -= (level.drain || 22) * dt;
+        streamTimer += dt;
+        SoundFX.trickle();
+        if (streamTimer >= 0.032) {
+          streamTimer = 0;
+          const hand = getHandPos();
+          const v = launchVelocity();
+          streamParticles.push({
+            x: hand.x + 6,
+            y: hand.y,
+            vx: v.vx * 0.92 + (Math.random() - 0.5) * 16,
+            vy: v.vy * 0.92 + (Math.random() - 0.5) * 16,
+            life: 3,
+          });
+        }
+        updateEnergyUI();
+      } else {
+        energyLeft = 0;
+        stopStream();
+      }
+    }
+    // Bladder empty: judge once the last drops have landed
+    if (level.mode === 'stream' && energyLeft <= 0 && phase === 'aim' && !streamEnded && streamParticles.length === 0) {
+      streamEnded = true;
+      if (streamHits < level.streamGoal) {
+        triggerFail('😖', 'ฉี่หมดก่อนเต็ม!', `ลงไป ${streamHits}/${level.streamGoal} หยด ลองเล็งใหม่ อย่าให้กระเด็นนะ`);
+      }
+    }
+
+    // Update stream particles
+    if (streamParticles.length > 0) {
+      const t = level.target;
+      for (let i = streamParticles.length - 1; i >= 0; i--) {
+        const sp = streamParticles[i];
+        const fanF = getFanForceAt(sp.x, sp.y);
+        sp.vx += (currentWindX * 0.7 + fanF.fx) * dt;
+        sp.vy += (920 + fanF.fy) * dt;
+        sp.x += sp.vx * dt;
+        sp.y += sp.vy * dt;
+        sp.life -= dt;
+
+        // Coin collect
+        for (const c of coins) {
+          if (!c.taken && Math.hypot(sp.x - c.x, sp.y - c.y) < 34) {
+            c.taken = true;
+            coinsCollected++;
+            SoundFX.coin();
+            spawnBurst(c.x, c.y, '#facc15', 10);
+            fxEvent('coin', c.x, c.y);
+          }
+        }
+
+        // Hit target
+        if (sp.x > targetX - t.w / 2 + 8 && sp.x < targetX + t.w / 2 - 8 && sp.y > t.y - 14 && sp.y < t.y + 42) {
+          streamHits++;
+          if (Math.random() < 0.3) SoundFX.splash();
+          spawnBurst(sp.x, t.y - 4, '#fde047', 2);
+          if (Math.random() < 0.18) fxEvent('peeSplash', sp.x, t.y + (Art.GOAL_RIM_DY[t.type] != null ? Art.GOAL_RIM_DY[t.type] : -10) + 6);
+          streamParticles.splice(i, 1);
+          if (streamHits >= level.streamGoal && phase !== 'ended') {
+            stopStream();
+            triggerWin(t.type === 'bush' ? 'รดน้ำต้นไม้เสร็จพอดี!' : t.type === 'bucket' ? 'ลงถังจากยอดดอย! ตำนานชัดๆ' : 'เติมเต็มเป๊ะ! โล่งสบาย~');
+          }
+          continue;
+        }
+
+        // Splats: walker, obstacles, floor → mess
+        let splat = false;
+        if (level.walker && walkerState) {
+          const wk = level.walker;
+          if (sp.x > walkerState.x - wk.w / 2 && sp.x < walkerState.x + wk.w / 2 && sp.y > wk.y && sp.y < wk.y + wk.h) {
+            splat = true;
+            if (walkerHitToast <= 0) {
+              walkerHitToast = 1.6;
+              showToast(`🐃 ฉี่โดน${wk.name}! ${wk.name}หันมามองแรง`, 'danger', 1.4);
+              SoundFX.moo();
+            }
+          }
+        }
+        if (!splat) {
+          for (const o of level.obstacles) {
+            if (sp.x > o.x && sp.x < o.x + o.w && sp.y > o.y && sp.y < o.y + o.h) { splat = true; break; }
+          }
+        }
+        if (!splat && sp.y > GROUND_Y) splat = true;
+        if (splat) {
+          messCount++;
+          addPuddle(sp.x, Math.min(GROUND_Y, sp.y));
+          if (Math.random() < 0.35) fxEvent('peeSplash', sp.x, Math.min(GROUND_Y, sp.y) + 2);
+          streamParticles.splice(i, 1);
+          if (level.maxMess && messCount > level.maxMess && phase !== 'ended') {
+            stopStream();
+            triggerFail('💦', 'เลอะเต็มพื้นเลย!', 'ฉี่กระเด็นไปทั่ว เดี๋ยวโดนด่ายาวแน่ ลองเล็งให้นิ่งกว่านี้');
+          }
+          continue;
+        }
+        if (sp.life <= 0 || sp.x > WORLD_W + 40 || sp.x < -40) streamParticles.splice(i, 1);
+      }
+    }
+
+    // Single Projectile Physics
+    if (phase === 'flying' && projectile) {
+      const pType = PROJECTILE_TYPES[projectile.type];
+      const fanF = getFanForceAt(projectile.x, projectile.y);
+      const prevY = projectile.y;
+      if (projectile.rimCd > 0) projectile.rimCd -= dt;
+      if (projectile.catCd > 0) projectile.catCd -= dt;
+      projectile.vx += (currentWindX * pType.windScale + fanF.fx / pType.mass) * dt;
+      projectile.vy += (pType.gravity + fanF.fy / pType.mass) * dt;
+      projectile.x += projectile.vx * dt;
+      projectile.y += projectile.vy * dt;
+      projectile.rot += projectile.vrot * dt;
+      projectile.life += dt;
+
+      if (currentTrail.length === 0 || Math.hypot(projectile.x - currentTrail[currentTrail.length - 1].x, projectile.y - currentTrail[currentTrail.length - 1].y) > 14) {
+        currentTrail.push({ x: projectile.x, y: projectile.y });
+      }
+
+      // Coins
+      for (const c of coins) {
+        if (!c.taken && Math.hypot(projectile.x - c.x, projectile.y - c.y) < 36) {
+          c.taken = true;
+          coinsCollected++;
+          SoundFX.coin();
+          spawnBurst(c.x, c.y, '#facc15', 14);
+          fxEvent('coin', c.x, c.y);
+        }
+      }
+
+      // Near miss bonus with Mom warning
+      if (level.mom && momState.state === 'warning' && !nearMissAwarded && projectile.x > 650) {
+        nearMissAwarded = true;
+        SoundFX.nearMiss();
+        showToast('😱 เฉียดแม่หวุดหวิด!', 'good', 1.5);
+      }
+
+      // Obstacles collision
+      for (const obs of level.obstacles) {
+        if (
+          projectile.x + pType.radius > obs.x &&
+          projectile.x - pType.radius < obs.x + obs.w &&
+          projectile.y + pType.radius > obs.y &&
+          projectile.y - pType.radius < obs.y + obs.h
+        ) {
+          if (pType.fragile) { breakProjectile(`${pType.name}แตกกระจาย! ชน${obs.label || 'ของ'}`); break; }
+          const fromTop = projectile.y - projectile.vy * dt <= obs.y;
+          if (fromTop) {
+            projectile.y = obs.y - pType.radius;
+            if (obs.bouncy) {
+              // Trampoline awning: springy launch!
+              projectile.vy = -Math.max(520, Math.abs(projectile.vy) * obs.bouncy);
+              showToast('🎪 ผ้าใบเด้งดึ๋ง!', 'good', 1.0);
+              SoundFX.boing();
+              canopySagT = 0.35;
+              fxEvent('boing', projectile.x, obs.y);
+            } else {
+              projectile.vy = -Math.abs(projectile.vy) * Math.max(0.4, pType.bounce);
+            }
+          } else {
+            projectile.vx = -projectile.vx * Math.max(0.45, pType.bounce);
+            projectile.x = projectile.vx < 0 ? obs.x - pType.radius : obs.x + obs.w + pType.radius;
+          }
+          projectile.bounces++;
+          SoundFX.bounce();
+          spawnBurst(projectile.x, projectile.y, '#fde047', 6);
+        }
+      }
+      if (!projectile) return;
+
+      // Sleeping Dad / Boss: hitting them = instant fail!
+      if (level.sleeper) {
+        const sl = level.sleeper;
+        if (projectile.x + pType.radius * 0.7 > sl.x && projectile.x - pType.radius * 0.7 < sl.x + sl.w &&
+            projectile.y + pType.radius * 0.7 > sl.y && projectile.y - pType.radius * 0.7 < GROUND_Y) {
+          sleeperAwake = true;
+          shakeMag = 16;
+          if ((sl.kind || 'dad') === 'boss') SoundFX.bossHey(); else SoundFX.dadAwake();
+          fxEvent('angry', projectile.x, projectile.y);
+          spawnBurst(projectile.x, projectile.y, '#ef4444', 16);
+          ghostTrail = [...currentTrail];
+          projectile = null;
+          const dn = CharacterStudio.get(sl.kind || 'dad').name;
+          showToast(`😡 ${dn}ตื่นแล้ว!!`, 'danger', 2);
+          triggerFail('😡', `${dn}ตื่นแล้ว!`, sl.failMsg || `ปาโดน${dn}เต็มๆ ซวยแล้วงานนี้`);
+          return;
+        }
+      }
+
+      // Cat swat collision!
+      if (level.cat && !(projectile.catCd > 0) && Math.hypot(projectile.x - level.cat.x, projectile.y - catState.y) < 50) {
+        projectile.catCd = 0.6;
+        SoundFX.catSwat();
+        catSwipeT = 0.5;
+        shakeMag = 10;
+        projectile.vx = -Math.abs(projectile.vx) * 0.65 - 120;
+        projectile.vy = -280;
+        projectile.vrot = 16;
+        const catName = CharacterStudio.get('cat').name;
+        showToast(`🐾 ${catName}ตะปบปลิวเลย!!`, 'danger', 1.8);
+        spawnBurst(level.cat.x, catState.y, '#fb923c', 16);
+      }
+
+      // Bird collision!
+      if (level.bird && !birdState.hit && Math.hypot(projectile.x - birdState.x, projectile.y - birdState.y) < 42) {
+        birdState.hit = true;
+        birdState.poopX = level.playerX + 10;
+        birdState.poopY = birdState.y + 15;
+        SoundFX.birdSquawk();
+        shakeMag = 9;
+        projectile.vx *= -0.4;
+        projectile.vy = 180;
+        fxEvent('feathers', birdState.x, birdState.y);
+        const birdName = CharacterStudio.get('bird').name;
+        showToast(`💩 ชน${birdName}เต็มๆ โดนทิ้งบอมบ์!`, 'danger', 1.9);
+        spawnBurst(birdState.x, birdState.y, '#fff', 14);
+      }
+
+      // Right wall bounce (for fun trick shots!)
+      if (projectile.x + pType.radius > WORLD_W - 14) {
+        projectile.x = WORLD_W - 14 - pType.radius;
+        projectile.vx = -Math.abs(projectile.vx) * Math.max(0.55, pType.bounce);
+        SoundFX.bounce();
+      }
+
+      // Close call! Slow-mo + camera zoom when the item is about to drop in
+      {
+        const tt = level.target;
+        if (!projectile.closeCall && projectile.vy > 0 && Math.abs(projectile.x - targetX) < tt.w * 1.1 &&
+            projectile.y < tt.y - 10 && projectile.y > tt.y - 150) {
+          projectile.closeCall = true;
+          slowMoTimer = Math.max(slowMoTimer, 0.5);
+          closeCallT = 1.1;
+          SoundFX.closeCall();
+          fxEvent('closecall', targetX, tt.y);
+        }
+      }
+      if ((fanF.fx || fanF.fy) && level.fan) SoundFX.whoosh();
+
+      // Target check: must drop INTO the opening from above (no more flat side-entries)
+      const t = level.target;
+      const halfW = t.w / 2;
+      const rimY = t.y - 10;
+      const inner = halfW - 9;
+      const dxT = projectile.x - targetX;
+      if (prevY <= rimY && projectile.y > rimY && projectile.vy > 0 && Math.abs(dxT) < inner) {
+        const impact = Math.hypot(projectile.vx, projectile.vy);
+        if (pType.fragile && impact > pType.fragile) {
+          breakProjectile(`แรงไป! ${pType.name}แตกคา${t.label || 'เป้า'}`);
+          return;
+        }
+        const hadBounce = projectile.bounces > 0;
+        const rimHit = projectile.rimHit;
+        ghostTrail = [...currentTrail];
+        projectile = null;
+        onTargetHit(rimHit ? 'ติดขอบแล้วลง! ใจหายใจคว่ำ' : hadBounce ? 'ชิ่งเทพลงเป้า!' : 'ลงเป้าสวยงาม!');
+        return;
+      }
+      // Rim edges: round bumpers (dramatic "ติดขอบ" bounces)
+      if (!(projectile.rimCd > 0)) {
+        for (const ex of [targetX - halfW, targetX + halfW]) {
+          const ddx = projectile.x - ex, ddy = projectile.y - rimY;
+          const d = Math.hypot(ddx, ddy);
+          if (d < pType.radius * 0.45 + 4 && d > 0.01) {
+            const nx = ddx / d, ny = ddy / d;
+            const vn = projectile.vx * nx + projectile.vy * ny;
+            if (vn < 0) {
+              projectile.vx -= 1.55 * vn * nx;
+              projectile.vy -= 1.55 * vn * ny;
+              projectile.vx *= 0.8; projectile.vy *= 0.8;
+            }
+            projectile.rimCd = 0.12;
+            projectile.rimHit = true;
+            rimFlashT = 0.6;
+            SoundFX.rim();
+            fxEvent('rim', ex, rimY);
+            showToast('😬 ติดขอบ!', '', 0.9);
+            spawnBurst(ex, rimY, '#fff', 6);
+            break;
+          }
+        }
+      }
+      // Basket body sides are solid
+      if (projectile.y > rimY + 6 && projectile.y < GROUND_Y && Math.abs(dxT) < halfW + pType.radius * 0.5) {
+        const side = Math.sign(dxT) || 1;
+        projectile.x = targetX + side * (halfW + pType.radius * 0.5 + 1);
+        projectile.vx = side * Math.abs(projectile.vx) * 0.45;
+        if (pType.fragile) { breakProjectile(`${pType.name}ชนข้าง${t.label || 'เป้า'}แตก!`); return; }
+      }
+
+      if (projectile.y + pType.radius > GROUND_Y) {
+        if (!pType.fragile && projectile.bounces < 2 && pType.bounce >= 0.6 && Math.abs(projectile.vy) > 180) {
+          projectile.y = GROUND_Y - pType.radius;
+          projectile.vy = -Math.abs(projectile.vy) * pType.bounce;
+          projectile.vx *= 0.82;
+          projectile.bounces++;
+          SoundFX.bounce();
+        } else if (pType.fragile) {
+          breakProjectile(`${pType.name}ตกพื้นแตกเละ!`);
+          return;
+        } else {
+          spawnBurst(projectile.x, GROUND_Y - 6, '#cbd5e1', 10);
+          SoundFX.thud();
+          missShot('พลาดนิดเดียว! ดูเส้นประรอบที่แล้วแล้วแก้เลย');
+          return;
+        }
+      } else if (projectile.x < -80 || projectile.life > 7) {
+        missShot('ปลิวออกนอกฉาก! ลองปรับมุมใหม่');
+      }
+    }
+
+    // Particles
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.vy += 480 * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.life -= dt;
+      if (p.life <= 0) particles.splice(i, 1);
+    }
+
+    // Confetti
+    for (let i = confetti.length - 1; i >= 0; i--) {
+      const c = confetti[i];
+      c.vy += 520 * dt;
+      c.x += c.vx * dt;
+      c.y += c.vy * dt;
+      c.rot += c.vrot * dt;
+      c.life -= dt;
+      if (c.life <= 0) confetti.splice(i, 1);
+    }
+  }
+
+  // ---- Drawing ----
+  // ---- Drawing Helpers ----
+  function drawShadow(x, y, rx, ry, alpha = 0.2) {
+    ctx.save();
+    ctx.fillStyle = `rgba(27,29,36,${alpha})`;
+    ctx.beginPath();
+    ctx.ellipse(x, y, Math.max(4, rx), Math.max(2, ry), 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawCuteFace(x, y, scale = 1, style = 'happy', color = '#1b1d24') {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(scale, scale);
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    // Rosy cheeks
+    ctx.fillStyle = 'rgba(251,113,133,0.48)';
+    ctx.beginPath();
+    ctx.ellipse(-18, 4, 6.5, 3.8, 0, 0, Math.PI * 2);
+    ctx.ellipse(18, 4, 6.5, 3.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Eyes
+    ctx.fillStyle = color;
+    ctx.strokeStyle = color;
+    if (style === 'wink') {
+      ctx.beginPath();
+      ctx.arc(-11, -3, 3.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.beginPath();
+      ctx.arc(-12.2, -4.4, 1.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.arc(11, -2, 4, Math.PI * 1.1, Math.PI * 1.9);
+      ctx.stroke();
+    } else if (style === 'excited') {
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.arc(-11, -2, 4.2, Math.PI * 1.1, Math.PI * 1.9);
+      ctx.moveTo(6.8, -2);
+      ctx.arc(11, -2, 4.2, Math.PI * 1.1, Math.PI * 1.9);
+      ctx.stroke();
+    } else {
+      for (const ex of [-11, 11]) {
+        ctx.beginPath();
+        ctx.arc(ex, -3, 3.6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#fff';
+        ctx.beginPath();
+        ctx.arc(ex - 1.2, -4.3, 1.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = color;
+      }
+    }
+
+    // Smile
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    if (style === 'excited') {
+      ctx.arc(0, 2, 7.5, 0, Math.PI);
+      ctx.closePath();
+      ctx.fillStyle = '#fb7185';
+      ctx.fill();
+      ctx.stroke();
+    } else {
+      ctx.moveTo(-7, 2);
+      ctx.quadraticCurveTo(0, 10, 7, 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawCuteCloud(cx, cy, sc = 1) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(sc, sc);
+    // Soft underside shadow
+    ctx.fillStyle = 'rgba(148,163,184,0.22)';
+    ctx.beginPath();
+    ctx.ellipse(30, 20, 44, 14, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // Fluffy white cloud
+    ctx.fillStyle = 'rgba(255,255,255,0.92)';
+    ctx.beginPath();
+    ctx.arc(0, 6, 22, 0, Math.PI * 2);
+    ctx.arc(24, -4, 30, 0, Math.PI * 2);
+    ctx.arc(52, 6, 22, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawSmilingSun(sx, sy, r = 46) {
+    ctx.save();
+    ctx.translate(sx, sy);
+    // Rotating gentle rays
+    ctx.save();
+    ctx.rotate(time * 0.25);
+    ctx.fillStyle = 'rgba(253,224,71,0.45)';
+    for (let i = 0; i < 12; i++) {
+      ctx.rotate((Math.PI * 2) / 12);
+      ctx.beginPath();
+      ctx.moveTo(-8, -r - 4);
+      ctx.lineTo(0, -r - 24);
+      ctx.lineTo(8, -r - 4);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+
+    const sg = ctx.createRadialGradient(-r * 0.25, -r * 0.25, r * 0.1, 0, 0, r);
+    sg.addColorStop(0, '#fef9c3');
+    sg.addColorStop(0.65, '#facc15');
+    sg.addColorStop(1, '#f59e0b');
+    ctx.fillStyle = sg;
+    ctx.strokeStyle = '#1b1d24';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    drawCuteFace(0, 4, r / 38, 'happy', '#78350f');
+    ctx.restore();
+  }
+
+  function drawPottedPlant(px, py) {
+    ctx.save();
+    ctx.translate(px, py);
+    drawShadow(0, 2, 26, 7, 0.16);
+    // Leaves
+    ctx.strokeStyle = '#1b1d24';
+    ctx.lineWidth = 3;
+    const sway = Math.sin(time * 1.8 + px) * 0.06;
+    for (const [ang, col] of [[-0.6 + sway, '#22c55e'], [-0.18 + sway, '#4ade80'], [0.22 + sway, '#16a34a'], [0.6 + sway, '#4ade80']]) {
+      ctx.save();
+      ctx.translate(0, -34);
+      ctx.rotate(ang);
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.ellipse(0, -24, 10, 24, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+    // Pot with highlight
+    ctx.fillStyle = '#ea580c';
+    ctx.beginPath();
+    ctx.moveTo(-20, -34);
+    ctx.lineTo(20, -34);
+    ctx.lineTo(14, 0);
+    ctx.lineTo(-14, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#fb923c';
+    ctx.beginPath();
+    ctx.roundRect(-23, -42, 46, 10, 5);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Animated sky pieces: drawn live in Canvas2D, or registered as separate Pixi sprites when baking
+  let skyItems = { suns: [], clouds: [], glows: [] };
+  function addSun(x, y, r) {
+    if (bakingStatic) { skyItems.suns.push({ x, y, r }); return; }
+    drawSmilingSun(x, y, r);
+  }
+  function addCloud(cx, cy, sc) {
+    if (bakingStatic) { skyItems.clouds.push({ cx, cy, sc }); return; }
+    drawCuteCloud(((cx + time * 14) % (WORLD_W + 220)) - 110, cy, sc);
+  }
+
+  // Cliff: the painted lower ledge on the right sits ~50 units below the bucket's base (collision stays put),
+  // so that part of the floor layer is lifted under the bucket and its rock face is extended downwards.
+  function drawCliffLayers(layers) {
+    const [far, mid, floor] = layers;
+    const sx = floor.naturalWidth / WORLD_W, sy = floor.naturalHeight / WORLD_H;
+    ctx.drawImage(far, 0, 0, WORLD_W, WORLD_H);
+    ctx.drawImage(mid, 0, 0, WORLD_W, WORLD_H);
+    const cut = 880, lift = 50;
+    ctx.drawImage(floor, 0, 0, cut * sx, floor.naturalHeight, 0, 0, cut, WORLD_H);
+    // rock texture under the lifted ledge (bottom slice repeated), then the lifted ledge itself
+    ctx.drawImage(floor, cut * sx, 615 * sy, (WORLD_W - cut) * sx, 35 * sy, cut, WORLD_H - lift - 4, WORLD_W - cut, lift + 4);
+    ctx.drawImage(floor, cut * sx, 0, (WORLD_W - cut) * sx, floor.naturalHeight, cut, -lift, WORLD_W - cut, WORLD_H);
+  }
+  function drawBackground() {
+    // Painted scene (far → mid → floor) from the art pack; old drawing stays as fallback
+    const layers = Art.sceneLayers(level.scene);
+    if (layers) {
+      if (level.scene === 'cliff') { drawCliffLayers(layers); return; }
+      for (const im of layers) ctx.drawImage(im, 0, 0, WORLD_W, WORLD_H);
+      return;
+    }
+    const palettes = {
+      bedroom: { wall: '#fffbeb', wall2: '#fde68a', floor: '#d97706', floorLight: '#f59e0b', stripe: 'rgba(251,191,36,0.14)' },
+      living: { wall: '#ecfeff', wall2: '#bae6fd', floor: '#b45309', floorLight: '#d97706', stripe: 'rgba(14,165,233,0.08)' },
+      balcony: { wall: '#7dd3fc', wall2: '#e0f2fe', floor: '#94a3b8', floorLight: '#cbd5e1', stripe: null },
+      yard: { wall: '#7dd3fc', wall2: '#fef9c3', floor: '#4d7c0f', floorLight: '#84cc16', stripe: null },
+      kitchen: { wall: '#fff7ed', wall2: '#fed7aa', floor: '#cbd5e1', floorLight: '#f1f5f9', stripe: null },
+      bathroom: { wall: '#f0f9ff', wall2: '#bae6fd', floor: '#cbd5e1', floorLight: '#e2e8f0', stripe: null },
+      market: { wall: '#fb923c', wall2: '#fde68a', floor: '#57534e', floorLight: '#78716c', stripe: null },
+      office: { wall: '#e0e7ff', wall2: '#c7d2fe', floor: '#475569', floorLight: '#64748b', stripe: null },
+      mookata: { wall: '#1e1b4b', wall2: '#7c3aed', floor: '#44403c', floorLight: '#57534e', stripe: null },
+      restroom: { wall: '#ecfccb', wall2: '#bef264', floor: '#94a3b8', floorLight: '#cbd5e1', stripe: null },
+      field: { wall: '#7dd3fc', wall2: '#fef9c3', floor: '#65a30d', floorLight: '#84cc16', stripe: null },
+      cliff: { wall: '#1e1b4b', wall2: '#4338ca', floor: '#14532d', floorLight: '#166534', stripe: null },
+      bus: { wall: '#f5f5f4', wall2: '#d6d3d1', floor: '#78716c', floorLight: '#a8a29e', stripe: null },
+    };
+    const pal = palettes[level.scene] || palettes.bedroom;
+
+    // Sky / wall gradient
+    const g = ctx.createLinearGradient(0, 0, 0, GROUND_Y);
+    g.addColorStop(0, pal.wall);
+    g.addColorStop(1, pal.wall2);
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, WORLD_W, GROUND_Y);
+
+    if (level.scene === 'cliff') {
+      drawCliffBackdrop();
+    } else if (level.scene === 'field') {
+      drawFieldBackdrop();
+    } else if (level.scene === 'bus') {
+      drawBusBackdrop();
+    } else if (level.scene === 'market' || level.scene === 'mookata') {
+      drawNightMarketBackdrop(level.scene === 'mookata');
+    } else if (level.scene === 'office') {
+      drawOfficeBackdrop();
+    } else if (level.scene === 'bedroom' || level.scene === 'living') {
+      // Cozy vertical pastel stripes
+      ctx.fillStyle = pal.stripe;
+      for (let x = 0; x < WORLD_W; x += 64) {
+        ctx.fillRect(x, 0, 28, GROUND_Y);
+      }
+
+      // Baseboard molding
+      ctx.fillStyle = '#fffdf5';
+      ctx.fillRect(0, GROUND_Y - 26, WORLD_W, 26);
+      ctx.strokeStyle = 'rgba(27,29,36,0.18)';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(0, GROUND_Y - 26);
+      ctx.lineTo(WORLD_W, GROUND_Y - 26);
+      ctx.stroke();
+
+      // Sunlit Window with sky & curtains
+      const wx = 330, wy = 98, ww = 230, wh = 160;
+      ctx.save();
+      // Diagonal soft sunbeam shaft across room
+      const beamG = ctx.createLinearGradient(wx, wy, wx + 220, GROUND_Y);
+      beamG.addColorStop(0, 'rgba(255,255,220,0.34)');
+      beamG.addColorStop(1, 'rgba(255,255,220,0)');
+      ctx.fillStyle = beamG;
+      ctx.beginPath();
+      ctx.moveTo(wx, wy + wh);
+      ctx.lineTo(wx + ww, wy);
+      ctx.lineTo(wx + ww + 230, GROUND_Y);
+      ctx.lineTo(wx + 90, GROUND_Y);
+      ctx.closePath();
+      ctx.fill();
+
+      // Window sky
+      const wg = ctx.createLinearGradient(wx, wy, wx, wy + wh);
+      wg.addColorStop(0, '#38bdf8');
+      wg.addColorStop(1, '#bae6fd');
+      ctx.fillStyle = wg;
+      ctx.strokeStyle = '#1b1d24';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.roundRect(wx, wy, ww, wh, 12);
+      ctx.fill();
+      ctx.stroke();
+      // Cloud inside window
+      ctx.fillStyle = 'rgba(255,255,255,0.88)';
+      ctx.beginPath();
+      ctx.arc(wx + 75, wy + 55, 18, 0, Math.PI * 2);
+      ctx.arc(wx + 98, wy + 48, 22, 0, Math.PI * 2);
+      ctx.arc(wx + 122, wy + 57, 16, 0, Math.PI * 2);
+      ctx.fill();
+      // Window muntins
+      ctx.beginPath();
+      ctx.moveTo(wx + ww / 2, wy); ctx.lineTo(wx + ww / 2, wy + wh);
+      ctx.moveTo(wx, wy + wh / 2); ctx.lineTo(wx + ww, wy + wh / 2);
+      ctx.stroke();
+      // Curtains
+      ctx.fillStyle = level.scene === 'bedroom' ? '#fda4af' : '#5eead4';
+      ctx.beginPath();
+      ctx.roundRect(wx - 26, wy - 6, 36, wh + 20, 12);
+      ctx.roundRect(wx + ww - 10, wy - 6, 36, wh + 20, 12);
+      ctx.fill();
+      ctx.stroke();
+      // Sill
+      ctx.fillStyle = '#fffdf5';
+      ctx.beginPath();
+      ctx.roundRect(wx - 18, wy + wh - 4, ww + 36, 16, 6);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+
+      // Cute framed smiling poster
+      ctx.save();
+      ctx.translate(760, 125);
+      ctx.fillStyle = 'rgba(27,29,36,0.12)';
+      ctx.beginPath();
+      ctx.roundRect(6, 6, 118, 128, 10);
+      ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.strokeStyle = '#1b1d24';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.roundRect(0, 0, 118, 128, 10);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#fde047';
+      ctx.beginPath();
+      ctx.roundRect(12, 12, 94, 104, 6);
+      ctx.fill();
+      ctx.fillStyle = '#f97316';
+      ctx.beginPath();
+      ctx.arc(59, 64, 30, 0, Math.PI * 2);
+      ctx.fill();
+      drawCuteFace(59, 66, 0.9, 'wink', '#fff');
+      ctx.restore();
+
+      // Cozy potted plant
+      drawPottedPlant(280, GROUND_Y);
+    } else if (level.scene === 'bathroom' || level.scene === 'kitchen' || level.scene === 'restroom') {
+      // Glossy pastel tiles
+      const tileW = 90, tileH = 75;
+      for (let x = 0; x < WORLD_W; x += tileW) {
+        for (let y = 0; y < GROUND_Y; y += tileH) {
+          const alt = ((x / tileW) + (y / tileH)) % 2 === 0;
+          ctx.fillStyle = alt ? 'rgba(255,255,255,0.42)' : 'rgba(255,255,255,0.12)';
+          ctx.fillRect(x, y, tileW, tileH);
+        }
+      }
+      ctx.strokeStyle = 'rgba(27,29,36,0.09)';
+      ctx.lineWidth = 2;
+      for (let x = 0; x <= WORLD_W; x += tileW) {
+        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, GROUND_Y); ctx.stroke();
+      }
+      for (let y = 0; y <= GROUND_Y; y += tileH) {
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(WORLD_W, y); ctx.stroke();
+      }
+      // Subtle diagonal sheen
+      ctx.fillStyle = 'rgba(255,255,255,0.22)';
+      ctx.beginPath();
+      ctx.moveTo(220, 0); ctx.lineTo(420, 0);
+      ctx.lineTo(140, GROUND_Y); ctx.lineTo(-40, GROUND_Y);
+      ctx.closePath();
+      ctx.fill();
+
+      // Cute wall shelf with smiling rubber duck / jar
+      ctx.save();
+      if (level.scene === 'restroom') ctx.globalAlpha = 0;
+      ctx.fillStyle = '#fffdf5';
+      ctx.strokeStyle = '#1b1d24';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.roundRect(360, 210, 190, 16, 6);
+      ctx.fill(); ctx.stroke();
+      ctx.font = '32px serif';
+      ctx.fillText(level.scene === 'bathroom' ? '🦆' : '🍯', 385, 206);
+      ctx.fillText(level.scene === 'bathroom' ? '🧴' : '🫖', 445, 206);
+      ctx.fillText(level.scene === 'bathroom' ? '🫧' : '🍪', 502, 206);
+      ctx.restore();
+      if (level.scene === 'restroom') {
+        // Gas-station restroom: sign, partitions, a mop bucket
+        ctx.save();
+        ctx.fillStyle = '#1d4ed8'; ctx.strokeStyle = '#1b1d24'; ctx.lineWidth = 3.5;
+        ctx.beginPath(); ctx.roundRect(560, 60, 170, 56, 10); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#fff'; ctx.font = '800 24px Kanit, sans-serif'; ctx.textAlign = 'center';
+        ctx.fillText('🚹 ห้องน้ำชาย', 645, 97);
+        ctx.fillStyle = 'rgba(100,116,139,0.55)';
+        for (const px of [620, 900]) { ctx.beginPath(); ctx.roundRect(px, 300, 16, 220, 6); ctx.fill(); ctx.stroke(); }
+        ctx.font = '46px serif';
+        ctx.fillText('🪣', 1080, 540);
+        ctx.fillStyle = '#facc15'; ctx.beginPath(); ctx.roundRect(980, 150, 120, 40, 8); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#1b1d24'; ctx.font = '800 16px Kanit, sans-serif';
+        ctx.fillText('⚠️ พื้นเปียก', 1040, 177);
+        ctx.restore();
+      }
+    } else {
+      // Balcony / Yard cheerful outdoor sky!
+      addSun(1030, 108, 46);
+      for (const [cx, cy, sc] of [[180, 105, 0.95], [560, 88, 1.15], [880, 145, 0.8]]) addCloud(cx, cy, sc);
+
+      if (level.scene === 'yard') {
+        // Parallax rolling pastel hills
+        ctx.fillStyle = '#86efac';
+        ctx.beginPath();
+        ctx.moveTo(0, GROUND_Y);
+        ctx.quadraticCurveTo(280, 390, 580, 480);
+        ctx.quadraticCurveTo(900, 370, WORLD_W, 470);
+        ctx.lineTo(WORLD_W, GROUND_Y);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.fillStyle = '#4ade80';
+        ctx.beginPath();
+        ctx.moveTo(0, GROUND_Y);
+        ctx.quadraticCurveTo(360, 470, 740, 505);
+        ctx.quadraticCurveTo(1020, 460, WORLD_W, 520);
+        ctx.lineTo(WORLD_W, GROUND_Y);
+        ctx.closePath();
+        ctx.fill();
+
+        // Cute flowers along the grass edge
+        for (const fx of [280, 360, 710, 840, 1110]) {
+          ctx.fillStyle = fx % 2 === 0 ? '#f472b6' : '#fde047';
+          ctx.beginPath();
+          ctx.arc(fx, GROUND_Y - 6, 6, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else {
+        // Pastel distant city skyline
+        ctx.fillStyle = 'rgba(148,163,184,0.3)';
+        for (const [bx, bw, bh] of [[80, 70, 150], [160, 90, 210], [320, 80, 170], [430, 110, 230], [670, 95, 190], [820, 85, 220], [980, 100, 160]]) {
+          ctx.beginPath();
+          ctx.roundRect(bx, GROUND_Y - bh - 50, bw, bh + 50, [8, 8, 0, 0]);
+          ctx.fill();
+        }
+        // Cute balcony railing
+        ctx.strokeStyle = '#334155';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(0, GROUND_Y - 76);
+        ctx.lineTo(WORLD_W, GROUND_Y - 76);
+        ctx.stroke();
+        ctx.lineWidth = 3;
+        for (let rx = 30; rx < WORLD_W; rx += 56) {
+          ctx.beginPath();
+          ctx.moveTo(rx, GROUND_Y - 76);
+          ctx.lineTo(rx, GROUND_Y);
+          ctx.stroke();
+        }
+      }
+    }
+
+    // Dimensional Floor with top highlight gradient & plank/tile lines
+    const fg = ctx.createLinearGradient(0, GROUND_Y, 0, WORLD_H);
+    fg.addColorStop(0, pal.floorLight);
+    fg.addColorStop(1, pal.floor);
+    ctx.fillStyle = fg;
+    ctx.fillRect(0, GROUND_Y, WORLD_W, WORLD_H - GROUND_Y);
+
+    ctx.strokeStyle = 'rgba(27,29,36,0.12)';
+    ctx.lineWidth = 2;
+    for (let x = 0; x <= WORLD_W; x += 120) {
+      ctx.beginPath();
+      ctx.moveTo(x, GROUND_Y);
+      ctx.lineTo(x - 36, WORLD_H);
+      ctx.stroke();
+    }
+
+    ctx.strokeStyle = '#1b1d24';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(0, GROUND_Y);
+    ctx.lineTo(WORLD_W, GROUND_Y);
+    ctx.stroke();
+  }
+
+
+  // ---- New scenes: Thai night market / mookata / office ----
+  function drawStringLights(y0, sag, count, colors) {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(27,29,36,0.55)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(-10, y0);
+    ctx.quadraticCurveTo(WORLD_W / 2, y0 + sag * 2, WORLD_W + 10, y0);
+    ctx.stroke();
+    for (let i = 1; i < count; i++) {
+      const u = i / count;
+      const bx = -10 + u * (WORLD_W + 20);
+      const by = (1 - u) * (1 - u) * y0 + 2 * (1 - u) * u * (y0 + sag * 2) + u * u * y0;
+      const col = colors[i % colors.length];
+      const tw = 0.55 + 0.45 * Math.sin(time * 3 + i * 1.7);
+      ctx.fillStyle = col;
+      if (bakingStatic) {
+        skyItems.glows.push({ x: bx, y: by + 10, color: col, phase: i * 1.7 });
+      } else {
+        ctx.globalAlpha = 0.25 * tw;
+        ctx.beginPath(); ctx.arc(bx, by + 10, 16, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+      ctx.beginPath(); ctx.ellipse(bx, by + 10, 6, 8, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = '#1b1d24'; ctx.lineWidth = 1.5; ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawNightMarketBackdrop(isMookata) {
+    // Stars / dusk sun
+    if (isMookata) {
+      ctx.fillStyle = 'rgba(255,255,255,0.8)';
+      for (let i = 0; i < 40; i++) {
+        const sx = (i * 137) % WORLD_W, sy = (i * 71) % 260;
+        const tw = 0.4 + 0.6 * Math.abs(Math.sin(time * 1.3 + i));
+        ctx.globalAlpha = tw;
+        ctx.fillRect(sx, sy, 2.5, 2.5);
+      }
+      ctx.globalAlpha = 1;
+      // Smiling moon
+      ctx.fillStyle = '#fef9c3';
+      ctx.strokeStyle = '#1b1d24'; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.arc(1050, 95, 40, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      drawCuteFace(1050, 98, 0.7, 'happy');
+    } else {
+      addSun(1060, 120, 44);
+    }
+    // Back row of stall silhouettes with striped roofs
+    const roofCols = isMookata ? ['#be123c', '#7c2d12'] : ['#dc2626', '#2563eb', '#16a34a', '#9333ea'];
+    for (let i = 0; i < 7; i++) {
+      const bx = 20 + i * 172, by = GROUND_Y - 175;
+      ctx.fillStyle = isMookata ? 'rgba(30,27,75,0.55)' : 'rgba(120,53,15,0.28)';
+      ctx.fillRect(bx + 10, by + 30, 150, 145);
+      const col = roofCols[i % roofCols.length];
+      for (let k = 0; k < 6; k++) {
+        ctx.fillStyle = k % 2 ? 'rgba(255,255,255,0.75)' : col;
+        ctx.globalAlpha = isMookata ? 0.55 : 0.7;
+        ctx.beginPath();
+        ctx.moveTo(bx + k * 28, by);
+        ctx.lineTo(bx + (k + 1) * 28, by);
+        ctx.lineTo(bx + (k + 1) * 28 + 4, by + 32);
+        ctx.lineTo(bx + k * 28 - 4, by + 32);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+    drawStringLights(60, 40, 22, isMookata ? ['#fde047', '#fb7185', '#fdba74'] : ['#fde047', '#f472b6', '#4ade80', '#60a5fa']);
+    if (!isMookata) {
+      // Hanging sign
+      ctx.save();
+      ctx.fillStyle = '#fffdf5'; ctx.strokeStyle = '#1b1d24'; ctx.lineWidth = 3.5;
+      ctx.beginPath(); ctx.roundRect(130, 118, 220, 48, 12); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#dc2626'; ctx.font = '800 26px Kanit, sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText('ตลาดนัดคลองถม', 240, 152);
+      ctx.restore();
+    } else {
+      ctx.save();
+      ctx.fillStyle = '#fde047'; ctx.strokeStyle = '#1b1d24'; ctx.lineWidth = 3.5;
+      ctx.beginPath(); ctx.roundRect(440, 150, 250, 50, 12); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#b91c1c'; ctx.font = '800 26px Kanit, sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText('หมูกระทะ 199 ไม่อั้น', 565, 185);
+      ctx.restore();
+    }
+  }
+
+  function drawCliffBackdrop() {
+    // starry night, moon, layered mountains (pee-off-a-cliff level)
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    for (let i = 0; i < 60; i++) {
+      const sx = (i * 197) % WORLD_W, sy = (i * 83) % 330;
+      ctx.globalAlpha = 0.35 + 0.65 * Math.abs(Math.sin(i * 1.7 + (bakingStatic ? 0 : time)));
+      ctx.fillRect(sx, sy, 2.5, 2.5);
+    }
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = '#fef9c3'; ctx.strokeStyle = '#1b1d24'; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.arc(980, 110, 42, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    drawCuteFace(980, 114, 0.7, 'happy');
+    for (const [col, base, amp, ph] of [['#3730a3', 380, 90, 0.3], ['#312e81', 440, 70, 1.4], ['#1e1b4b', 500, 50, 2.2]]) {
+      ctx.fillStyle = col;
+      ctx.beginPath(); ctx.moveTo(0, GROUND_Y);
+      for (let x = 0; x <= WORLD_W; x += 40) ctx.lineTo(x, base - Math.abs(Math.sin(x * 0.006 + ph)) * amp);
+      ctx.lineTo(WORLD_W, GROUND_Y); ctx.closePath(); ctx.fill();
+    }
+    // a few trees in the valley
+    ctx.font = '44px serif'; ctx.textAlign = 'center';
+    for (const tx of [560, 700, 1120]) ctx.fillText('🌲', tx, GROUND_Y - 4);
+  }
+
+  function drawFieldBackdrop() {
+    addSun(1040, 100, 44);
+    for (const [cx, cy, sc] of [[160, 110, 0.9], [620, 80, 1.1]]) addCloud(cx, cy, sc);
+    // distant mountains
+    ctx.fillStyle = '#93c5fd';
+    ctx.beginPath(); ctx.moveTo(0, 400);
+    for (let x = 0; x <= WORLD_W; x += 60) ctx.lineTo(x, 330 + Math.sin(x * 0.01) * 40);
+    ctx.lineTo(WORLD_W, 420); ctx.lineTo(0, 420); ctx.closePath(); ctx.fill();
+    // rice paddies in rows
+    for (let r = 0; r < 6; r++) {
+      const y = 400 + r * 26;
+      ctx.fillStyle = r % 2 ? '#84cc16' : '#a3e635';
+      ctx.fillRect(0, y, WORLD_W, 26);
+      ctx.strokeStyle = 'rgba(77,124,15,0.5)'; ctx.lineWidth = 2;
+      for (let x = (r * 17) % 30; x < WORLD_W; x += 30) {
+        ctx.beginPath(); ctx.moveTo(x, y + 20); ctx.lineTo(x + 3, y + 6); ctx.stroke();
+      }
+    }
+    // little rest hut + parked car
+    ctx.font = '70px serif'; ctx.textAlign = 'center';
+    ctx.fillText('🛖', 1110, 420);
+    ctx.font = '58px serif';
+    ctx.fillText('🚗', 60, 545);
+  }
+
+  function drawBusBackdrop() {
+    // cramped tour-bus toilet: plastic walls, a round window with the highway
+    ctx.fillStyle = 'rgba(120,113,108,0.18)';
+    for (let x = 0; x < WORLD_W; x += 70) ctx.fillRect(x, 0, 4, GROUND_Y);
+    ctx.save();
+    ctx.translate(560, 200);
+    ctx.fillStyle = '#7dd3fc'; ctx.strokeStyle = '#1b1d24'; ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.ellipse(0, 0, 120, 80, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.save(); ctx.clip();
+    ctx.fillStyle = '#4ade80'; ctx.fillRect(-130, 20, 260, 70);
+    ctx.fillStyle = '#475569'; ctx.fillRect(-130, 40, 260, 30);
+    ctx.font = '34px serif'; ctx.textAlign = 'center';
+    ctx.fillText('🌴', -70, 25); ctx.fillText('🌴', 60, 25);
+    ctx.restore();
+    ctx.beginPath(); ctx.ellipse(0, 0, 120, 80, 0, 0, Math.PI * 2); ctx.stroke();
+    ctx.restore();
+    ctx.save();
+    ctx.fillStyle = '#ef4444'; ctx.strokeStyle = '#1b1d24'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.roundRect(820, 90, 230, 50, 10); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#fff'; ctx.font = '800 18px Kanit, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('ห้ามทิ้งกระดาษลงโถ 🚫🧻', 935, 122);
+    ctx.font = '40px serif';
+    ctx.fillText('🧻', 1120, 330);
+    ctx.restore();
+  }
+
+  function drawOfficeBackdrop() {
+    // Big windows with city view
+    for (const wx of [80, 470, 860]) {
+      const wy = 70, ww = 270, wh = 230;
+      const g = ctx.createLinearGradient(0, wy, 0, wy + wh);
+      g.addColorStop(0, '#7dd3fc'); g.addColorStop(1, '#e0f2fe');
+      ctx.fillStyle = g; ctx.strokeStyle = '#1b1d24'; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.roundRect(wx, wy, ww, wh, 10); ctx.fill(); ctx.stroke();
+      ctx.save();
+      ctx.beginPath(); ctx.roundRect(wx, wy, ww, wh, 10); ctx.clip();
+      ctx.fillStyle = 'rgba(100,116,139,0.45)';
+      for (let k = 0; k < 6; k++) {
+        const bh = 60 + ((k * 53 + wx) % 110);
+        ctx.fillRect(wx + k * 46, wy + wh - bh, 38, bh);
+      }
+      ctx.restore();
+      ctx.beginPath(); ctx.moveTo(wx + ww / 2, wy); ctx.lineTo(wx + ww / 2, wy + wh); ctx.stroke();
+    }
+    // Cubicle partitions in the back
+    ctx.fillStyle = 'rgba(148,163,184,0.55)';
+    ctx.strokeStyle = 'rgba(27,29,36,0.35)'; ctx.lineWidth = 2;
+    for (let i = 0; i < 6; i++) {
+      ctx.beginPath(); ctx.roundRect(30 + i * 200, GROUND_Y - 130, 180, 130, [8, 8, 0, 0]); ctx.fill(); ctx.stroke();
+    }
+    // Wall clock
+    ctx.save();
+    ctx.translate(410, 120);
+    ctx.fillStyle = '#fff'; ctx.strokeStyle = '#1b1d24'; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.arc(0, 0, 26, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(Math.cos(time * 0.4) * 16, Math.sin(time * 0.4) * 16);
+    ctx.moveTo(0, 0); ctx.lineTo(0, -12); ctx.stroke();
+    ctx.restore();
+    // AC unit blowing
+    ctx.save();
+    ctx.fillStyle = '#f8fafc'; ctx.strokeStyle = '#1b1d24'; ctx.lineWidth = 3.5;
+    ctx.beginPath(); ctx.roundRect(1010, 20, 160, 42, 10); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#1b1d24'; ctx.font = '700 12px Kanit, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('แอร์ 18°C', 1090, 46);
+    ctx.restore();
+  }
+
+  function drawSleeper() {
+    const sl = level.sleeper;
+    if (!sl) return;
+    const kind = sl.kind || 'dad';
+    const breathe = Math.sin(time * 2.2) * 3;
+    const artDone = drawSleeperArt();
+    ctx.save();
+    if (!artDone) {
+    ctx.strokeStyle = '#1b1d24';
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    if (kind === 'dad') {
+      const x0 = sl.x, w = sl.w;
+      drawShadow(x0 + w / 2, GROUND_Y + 2, w * 0.55, 10, 0.24);
+      // Sofa
+      ctx.fillStyle = '#0d9488'; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.roundRect(x0 - 10, GROUND_Y - 95, w + 20, 60, 16); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#14b8a6';
+      ctx.beginPath(); ctx.roundRect(x0 - 10, GROUND_Y - 50, w + 20, 44, 12); ctx.fill(); ctx.stroke();
+      ctx.beginPath(); ctx.roundRect(x0 - 26, GROUND_Y - 78, 30, 72, 12); ctx.fill(); ctx.stroke();
+      ctx.beginPath(); ctx.roundRect(x0 + w - 4, GROUND_Y - 78, 30, 72, 12); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#0f766e';
+      ctx.fillRect(x0 + 2, GROUND_Y - 8, 10, 8); ctx.fillRect(x0 + w - 12, GROUND_Y - 8, 10, 8);
+      // Dad lying: legs + belly that breathes
+      ctx.fillStyle = '#1e3a8a'; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.roundRect(x0 + w * 0.55, GROUND_Y - 72, w * 0.42, 24, 12); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#fbbf24';
+      ctx.beginPath();
+      ctx.ellipse(x0 + w * 0.38, GROUND_Y - 72 - breathe * 0.5, w * 0.24, 26 + breathe, 0, Math.PI, 0);
+      ctx.lineTo(x0 + w * 0.62, GROUND_Y - 50);
+      ctx.lineTo(x0 + w * 0.14, GROUND_Y - 50);
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+      // Socks
+      ctx.font = '26px serif'; ctx.textAlign = 'center';
+      ctx.fillText('🧦', x0 + w * 0.98, GROUND_Y - 52);
+      // Head on the armrest
+      ctx.save();
+      ctx.translate(x0 + 10, GROUND_Y - 92);
+      ctx.rotate(-0.35);
+      CharacterStudio.drawHead(ctx, 'dad', 28, sleeperAwake ? 'angry' : 'sleep');
+      ctx.restore();
+    } else {
+      // Boss at a desk
+      const cx = sl.x + sl.w / 2;
+      drawShadow(cx, GROUND_Y + 2, sl.w * 0.6, 10, 0.24);
+      // Chair back + body
+      ctx.fillStyle = '#334155'; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.roundRect(cx - 42, GROUND_Y - 175, 84, 100, 16); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#f8fafc';
+      ctx.beginPath(); ctx.roundRect(cx - 30, GROUND_Y - 140 + breathe * 0.3, 60, 70, 14); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#dc2626';
+      ctx.beginPath(); ctx.moveTo(cx, GROUND_Y - 136); ctx.lineTo(cx - 7, GROUND_Y - 110); ctx.lineTo(cx, GROUND_Y - 96); ctx.lineTo(cx + 7, GROUND_Y - 110); ctx.closePath(); ctx.fill(); ctx.stroke();
+      ctx.save();
+      ctx.translate(cx, GROUND_Y - 168 + breathe * 0.3);
+      CharacterStudio.drawHead(ctx, 'boss', 28, sleeperAwake ? 'angry' : 'normal');
+      ctx.restore();
+      // Desk
+      const dg = ctx.createLinearGradient(0, GROUND_Y - 95, 0, GROUND_Y);
+      dg.addColorStop(0, '#a16207'); dg.addColorStop(1, '#713f12');
+      ctx.fillStyle = dg;
+      ctx.beginPath(); ctx.roundRect(sl.x, GROUND_Y - 95, sl.w, 95, 8); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#fffdf5';
+      ctx.beginPath(); ctx.roundRect(sl.x + 14, GROUND_Y - 80, sl.w - 28, 22, 6); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#1b1d24'; ctx.font = '800 13px Kanit, sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText('ผู้จัดการฝ่าย', cx, GROUND_Y - 64);
+      // Mug + laptop
+      ctx.font = '26px serif';
+      ctx.fillText('☕', sl.x + 24, GROUND_Y - 100);
+      ctx.fillText('💻', sl.x + sl.w - 26, GROUND_Y - 100);
+    }
+    }
+    // Zzz or warning label
+    const name = CharacterStudio.get(kind).name;
+    if (kind === 'dad' && !sleeperAwake) {
+      ctx.fillStyle = '#1e3a8a';
+      ctx.font = '800 22px Kanit, sans-serif';
+      ctx.textAlign = 'left';
+      for (let i = 0; i < 3; i++) {
+        const u = ((time * 0.5 + i / 3) % 1);
+        ctx.globalAlpha = 1 - u;
+        ctx.fillText('Z', sl.x + 30 + u * 40, GROUND_Y - 130 - u * 70 - i * 2);
+      }
+      ctx.globalAlpha = 1;
+    }
+    ctx.fillStyle = 'rgba(254,226,226,0.95)';
+    ctx.strokeStyle = '#b91c1c'; ctx.lineWidth = 2.5;
+    const lx = sl.x + sl.w / 2;
+    ctx.beginPath(); ctx.roundRect(lx - 70, GROUND_Y + 9, 140, 24, 999); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#b91c1c'; ctx.font = '800 13px Kanit, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(`🚫 ห้ามโดน${name}`, lx, GROUND_Y + 26);
+    ctx.restore();
+  }
+
+  function drawWindIndicator(withLeaves = true, withPill = true) {
+    // Leaves
+    ctx.save();
+    if (withLeaves && !level.sway) for (const l of windLeaves) {
+      if (Math.abs(currentWindX) < 12) continue;
+      ctx.save();
+      ctx.translate(l.x, l.y);
+      ctx.rotate(l.rot);
+      ctx.fillStyle = '#4ade80';
+      ctx.strokeStyle = '#1b1d24';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, l.size, l.size * 0.45, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    if (withPill && Math.abs(currentWindX) > 15) {
+      const dir = currentWindX >= 0 ? 1 : -1;
+      const strength = Math.min(3, Math.ceil(Math.abs(currentWindX) / 90));
+      ctx.fillStyle = 'rgba(255,253,245,0.92)';
+      ctx.strokeStyle = '#1b1d24';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.roundRect(WORLD_W / 2 - 96, 16, 192, 36, 999);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#1b1d24';
+      ctx.font = '800 15px Kanit, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(
+        level.sway ? `🚌 รถเลี้ยว${dir > 0 ? 'ขวา →' : 'ซ้าย ←'}` : `${dir > 0 ? 'ลมส่ง →' : '← ลมต้าน'} ${'💨'.repeat(strength)}`,
+        WORLD_W / 2,
+        40
+      );
+    }
+    ctx.restore();
+  }
+
+  function drawSmokeColumn(f) {
+    // Neighbour's grill smoke rising (acts like an upward fan)
+    ctx.save();
+    const ox = f.x, oy = f.y - 68;
+    for (let i = 0; i < 14; i++) {
+      const u = ((time * 0.45 + i / 14) % 1);
+      const rad = ((fanAngle + Math.sin(time * 2 + i) * 6) * Math.PI) / 180;
+      const d = u * f.range;
+      const px = ox + Math.cos(rad) * d + Math.sin(time * 3 + i) * 10;
+      const py = oy + Math.sin(rad) * d;
+      ctx.fillStyle = `rgba(226,232,240,${0.55 * (1 - u)})`;
+      ctx.beginPath(); ctx.arc(px, py, 14 + u * 34, 0, Math.PI * 2); ctx.fill();
+    }
+    // Little grill on the neighbour table
+    ctx.fillStyle = '#94a3b8'; ctx.strokeStyle = '#1b1d24'; ctx.lineWidth = 3.5;
+    ctx.beginPath(); ctx.ellipse(ox, oy - 2, 34, 10, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#1b1d24'; ctx.font = '800 12px Kanit, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('ควันโต๊ะข้างๆ ⇡', ox, oy - 22);
+    ctx.restore();
+  }
+
+  function drawFan() {
+    if (!level.fan) return;
+    const f = level.fan;
+    if (f.style === 'smoke') { drawSmokeColumn(f); return; }
+    const rad = (fanAngle * Math.PI) / 180;
+
+    // Wind cone
+    ctx.save();
+    ctx.translate(f.x, f.y - 68);
+    ctx.rotate(rad);
+    const coneG = ctx.createLinearGradient(0, 0, f.range, 0);
+    coneG.addColorStop(0, 'rgba(56,189,248,0.28)');
+    coneG.addColorStop(1, 'rgba(56,189,248,0)');
+    ctx.fillStyle = coneG;
+    ctx.beginPath();
+    ctx.moveTo(0, -18);
+    ctx.lineTo(f.range, -110);
+    ctx.lineTo(f.range, 110);
+    ctx.lineTo(0, 18);
+    ctx.closePath();
+    ctx.fill();
+
+    // Moving air streaks inside cone
+    ctx.strokeStyle = 'rgba(255,255,255,0.8)';
+    ctx.lineWidth = 3;
+    for (let i = 0; i < 4; i++) {
+      const p = ((time * 1.9 + i * 0.25) % 1);
+      const sx = 24 + p * (f.range - 50);
+      const sy = (i - 1.5) * (16 + p * 38);
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(sx + 38, sy);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Fan stand & spinning head (art: fan body + spinning rotor, head turns with the sweep)
+    const fanImg = Art.get('fx/fan');
+    if (fanImg) {
+      const H = 168, W = H * (fanImg.naturalWidth / fanImg.naturalHeight);
+      drawShadow(f.x, GROUND_Y + 2, 40, 9, 0.22);
+      const turn = Math.cos(rad + Math.PI / 2); // -1..1 as the head sweeps
+      ctx.save();
+      ctx.translate(f.x, GROUND_Y + 2);
+      ctx.drawImage(fanImg, -W / 2, -H, W, H);
+      const rotor = Art.get('fx/rotor');
+      if (rotor) {
+        ctx.translate(0, -H + H * 0.36);
+        ctx.scale(0.55 + 0.45 * Math.abs(Math.cos(turn * 0.9)), 1);
+        ctx.rotate(time * 22);
+        const rw = W * 0.74;
+        ctx.globalAlpha = 0.92;
+        ctx.drawImage(rotor, -rw / 2, -rw / 2 * (rotor.naturalHeight / rotor.naturalWidth), rw, rw * (rotor.naturalHeight / rotor.naturalWidth));
+      }
+      ctx.restore();
+      return;
+    }
+    ctx.save();
+    drawShadow(f.x, GROUND_Y + 2, 36, 9, 0.22);
+    ctx.fillStyle = '#334155';
+    ctx.strokeStyle = '#1b1d24';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.roundRect(f.x - 32, GROUND_Y - 14, 64, 16, 8);
+    ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(f.x - 6, f.y - 68, 12, GROUND_Y - f.y + 56);
+    ctx.strokeRect(f.x - 6, f.y - 68, 12, GROUND_Y - f.y + 56);
+
+    ctx.translate(f.x, f.y - 68);
+    ctx.rotate(rad + Math.PI / 2);
+    const fanG = ctx.createRadialGradient(-10, -8, 4, 0, 0, 34);
+    fanG.addColorStop(0, '#ffffff');
+    fanG.addColorStop(1, '#bae6fd');
+    ctx.fillStyle = fanG;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 36, 24, 0, 0, Math.PI * 2);
+    ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#0ea5e9';
+    const bladeW = 14 + Math.sin(time * 28) * 14;
+    ctx.beginPath();
+    ctx.roundRect(-bladeW, -6, bladeW * 2, 12, 6);
+    ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.beginPath();
+    ctx.arc(0, 0, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawObstacles() {
+    for (const obs of level.obstacles) {
+      if (drawObstacleArt(obs)) continue;
+      if (obs.style === 'awning') { drawAwning(obs); continue; }
+      if (obs.style === 'table') { drawTable(obs); continue; }
+      if (obs.style === 'crates') { drawCrates(obs); continue; }
+      if (obs.style === 'cliff') { if (!Art.sceneLayers('cliff')) drawCliff(obs); continue; }
+      ctx.save();
+      // Drop shadow
+      ctx.fillStyle = 'rgba(27,29,36,0.18)';
+      ctx.beginPath();
+      ctx.roundRect(obs.x + 8, obs.y + 8, obs.w, obs.h, 10);
+      ctx.fill();
+
+      // 2.5D shaded body
+      const og = ctx.createLinearGradient(obs.x, obs.y, obs.x + obs.w, obs.y + obs.h);
+      og.addColorStop(0, obs.color || '#b45309');
+      og.addColorStop(1, '#451a03');
+      if ((obs.color || '').toLowerCase() === '#64748b') {
+        og.addColorStop(0, '#94a3b8');
+        og.addColorStop(1, '#475569');
+      }
+      ctx.fillStyle = og;
+      ctx.strokeStyle = '#1b1d24';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.roundRect(obs.x, obs.y, obs.w, obs.h, 10);
+      ctx.fill();
+      ctx.stroke();
+
+      // Top highlight bevel
+      ctx.fillStyle = 'rgba(255,255,255,0.22)';
+      ctx.beginPath();
+      ctx.roundRect(obs.x + 6, obs.y + 6, obs.w - 12, 14, 6);
+      ctx.fill();
+
+      // Panel / door detail
+      ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.roundRect(obs.x + 12, obs.y + 28, obs.w - 24, obs.h - 42, 6);
+      ctx.stroke();
+
+      ctx.fillStyle = '#fff';
+      ctx.font = '700 14px Kanit, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(obs.label || '', obs.x + obs.w / 2, obs.y + obs.h / 2 + 5);
+      ctx.restore();
+    }
+  }
+
+  function drawCliff(o) {
+    ctx.save();
+    const g = ctx.createLinearGradient(o.x, o.y, o.x + o.w, o.y + o.h);
+    g.addColorStop(0, '#a16207'); g.addColorStop(1, '#713f12');
+    ctx.fillStyle = g;
+    ctx.strokeStyle = '#1b1d24'; ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(o.x - 10, o.y + o.h);
+    ctx.lineTo(o.x - 10, o.y + 8);
+    ctx.lineTo(o.x + o.w - 6, o.y + 8);
+    ctx.lineTo(o.x + o.w + 14, o.y + 60);
+    ctx.lineTo(o.x + o.w - 4, o.y + 120);
+    ctx.lineTo(o.x + o.w + 22, o.y + 190);
+    ctx.lineTo(o.x + o.w + 6, o.y + o.h);
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.strokeStyle = 'rgba(27,29,36,0.25)'; ctx.lineWidth = 2.5;
+    for (const [x1, y1, x2, y2] of [[40, 70, 140, 90], [180, 130, 290, 150], [60, 190, 200, 210]]) {
+      ctx.beginPath(); ctx.moveTo(o.x + x1, o.y + y1); ctx.lineTo(o.x + x2, o.y + y2); ctx.stroke();
+    }
+    // grassy top
+    ctx.fillStyle = '#22c55e'; ctx.strokeStyle = '#1b1d24'; ctx.lineWidth = 3.5;
+    ctx.beginPath(); ctx.roundRect(o.x - 12, o.y - 6, o.w + 10, 20, 8); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#16a34a';
+    for (let k = 0; k < o.w; k += 22) {
+      ctx.beginPath(); ctx.moveTo(o.x + k, o.y - 4); ctx.lineTo(o.x + k + 6, o.y - 16); ctx.lineTo(o.x + k + 12, o.y - 4); ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawAwning(o) {
+    ctx.save();
+    ctx.strokeStyle = '#1b1d24'; ctx.lineWidth = 4;
+    // Poles
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(o.x + 10, o.y + o.h, 8, GROUND_Y - o.y - o.h);
+    ctx.fillRect(o.x + o.w - 18, o.y + o.h, 8, GROUND_Y - o.y - o.h);
+    ctx.strokeRect(o.x + 10, o.y + o.h, 8, GROUND_Y - o.y - o.h);
+    ctx.strokeRect(o.x + o.w - 18, o.y + o.h, 8, GROUND_Y - o.y - o.h);
+    // Small stall table under the awning
+    ctx.fillStyle = '#fde68a';
+    ctx.beginPath(); ctx.roundRect(o.x + 6, GROUND_Y - 70, o.w - 12, 20, 6); ctx.fill(); ctx.stroke();
+    ctx.font = '24px serif'; ctx.textAlign = 'center';
+    ctx.fillText('🍢🍡🥭', o.x + o.w / 2, GROUND_Y - 76);
+    // Striped springy canopy (squish animation)
+    const squish = Math.sin(time * 6) * 1.5;
+    const stripes = 6, sw = o.w / stripes;
+    for (let k = 0; k < stripes; k++) {
+      ctx.fillStyle = k % 2 ? '#fff' : '#ef4444';
+      ctx.beginPath();
+      ctx.moveTo(o.x + k * sw, o.y + squish);
+      ctx.lineTo(o.x + (k + 1) * sw, o.y + squish);
+      ctx.lineTo(o.x + (k + 1) * sw, o.y + o.h);
+      ctx.quadraticCurveTo(o.x + (k + 0.5) * sw, o.y + o.h + 12, o.x + k * sw, o.y + o.h);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.beginPath(); ctx.roundRect(o.x, o.y + squish, o.w, o.h - squish, 6); ctx.stroke();
+    ctx.fillStyle = '#1b1d24'; ctx.font = '800 12px Kanit, sans-serif';
+    ctx.fillText('เด้ง! ⤴', o.x + o.w / 2, o.y - 6);
+    ctx.restore();
+  }
+
+  function drawTable(o) {
+    ctx.save();
+    drawShadow(o.x + o.w / 2, GROUND_Y + 2, o.w * 0.55, 9, 0.22);
+    ctx.strokeStyle = '#1b1d24'; ctx.lineWidth = 4;
+    const top = 18;
+    const tg = ctx.createLinearGradient(0, o.y, 0, o.y + top);
+    tg.addColorStop(0, '#fef3c7'); tg.addColorStop(1, o.color || '#b45309');
+    // Legs
+    ctx.fillStyle = o.color || '#b45309';
+    ctx.beginPath(); ctx.roundRect(o.x + 12, o.y + top - 2, 16, o.h - top + 2, 4); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.roundRect(o.x + o.w - 28, o.y + top - 2, 16, o.h - top + 2, 4); ctx.fill(); ctx.stroke();
+    // Tablecloth / skirt
+    ctx.fillStyle = 'rgba(255,255,255,0.18)';
+    ctx.fillRect(o.x + 28, o.y + top, o.w - 56, 26);
+    ctx.fillStyle = tg;
+    ctx.beginPath(); ctx.roundRect(o.x, o.y, o.w, top, 6); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#fff'; ctx.font = '700 12px Kanit, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(o.label || '', o.x + o.w / 2, o.y + top + 40);
+    ctx.restore();
+  }
+
+  function drawCrates(o) {
+    ctx.save();
+    drawShadow(o.x + o.w / 2, GROUND_Y + 2, o.w * 0.6, 9, 0.22);
+    ctx.strokeStyle = '#1b1d24'; ctx.lineWidth = 3.5;
+    const fruits = ['🍉', '🍍', '🥭', '🍊', '🥥', '🍌'];
+    const ch = 64;
+    let k = 0;
+    for (let y = o.y + o.h - ch; y >= o.y - 1; y -= ch) {
+      const g = ctx.createLinearGradient(o.x, y, o.x + o.w, y + ch);
+      g.addColorStop(0, '#fdba74'); g.addColorStop(1, o.color || '#c2410c');
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.roundRect(o.x, y, o.w, ch, 6); ctx.fill(); ctx.stroke();
+      ctx.strokeStyle = 'rgba(27,29,36,0.35)'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(o.x + 8, y + ch / 2); ctx.lineTo(o.x + o.w - 8, y + ch / 2); ctx.stroke();
+      ctx.strokeStyle = '#1b1d24'; ctx.lineWidth = 3.5;
+      ctx.font = '26px serif'; ctx.textAlign = 'center';
+      ctx.fillText(fruits[k % fruits.length], o.x + o.w / 2, y + ch / 2 + 9);
+      k++;
+    }
+    ctx.restore();
+  }
+
+
+  // ---------- Art: targets ----------
+  // Goal image placed so its rim anchor sits on the physics rim (targetX, t.y - 10) and its
+  // drawn opening matches the level's opening width (t.w / rimRatio).
+  function placeGoalSprite(t, x, img, sp) {
+    const w = t.w / (sp.rimRatio || 0.8);
+    const px = sp.pixels || [img.naturalWidth, img.naturalHeight];
+    const h = w * (px[1] / px[0]);
+    const ra = sp.rimAnchor || [0.5, 0.2];
+    const rimY = t.y + (Art.GOAL_RIM_DY[t.type] != null ? Art.GOAL_RIM_DY[t.type] : -10);
+    return { img, x: x - w * ra[0], y: rimY - h * ra[1], w, h, rimY };
+  }
+  function goalPlacement(t, x, state) {
+    const base = Art.GOALS[t.type];
+    if (!base) return null;
+    let id = `${base}-${state}`;
+    // the toilet fills up with pee: switch to the full bowl once it is mostly full
+    if (t.type === 'toilet' && level.mode === 'stream' && state !== 'rim' &&
+        streamHits / level.streamGoal >= 0.6 && Art.get('goals2/toilet-full')) id = 'goals2/toilet-full';
+    const img = Art.get(id) || Art.get(`${base}-idle`);
+    const sp = Art.sprite(id) || Art.sprite(`${base}-idle`);
+    if (!img || !sp) return null;
+    const g = placeGoalSprite(t, x, img, sp);
+    g.id = id;
+    return g;
+  }
+  let rimFlashT = 0;
+  function drawTargetArt(t, x, y, elevated) {
+    if (!Art.enabled()) return false;
+    const state = phase === 'ended' && playerEmotion === 'win' ? 'win' : rimFlashT > 0 ? 'rim' : 'idle';
+    const g = goalPlacement(t, x, state);
+    if (!g) return false;
+    // contact shadow
+    drawShadow(x, g.y + g.h - 2, g.w * 0.42, 7, 0.22);
+    // Robot vacuum carrying the basket (moving floor target)
+    if (t.moving && !elevated) {
+      const vac = Art.get('obstacles/vacuum');
+      if (vac) {
+        const vw = Math.max(110, g.w * 0.85), vh = vw * (vac.naturalHeight / vac.naturalWidth);
+        Art.drawAt(ctx, vac, x, GROUND_Y + 2, vw, vh, 0.5, 1);
+      }
+    }
+    // Market vendor stands behind her tray
+    if (t.type === 'tray') {
+      const won = phase === 'ended' && playerEmotion === 'win';
+      const bodyId = won ? 'npc/cheer' : 'npc/seller';
+      const body = Art.get(bodyId);
+      if (body) {
+        const bw = 124, bh = bw * (body.naturalHeight / body.naturalWidth);
+        const bob = Math.sin(time * (t.moving ? 9 : 2.5)) * (t.moving ? 3 : 1.5);
+        const bx = x + 6, by = g.rimY + 26 + bob;
+        Art.drawAt(ctx, body, bx, by, bw, bh, 0.5, 1);
+        const nk = Art.neck(bodyId);
+        const nx = bx - bw / 2 + nk[0] * bw, ny = by - bh + nk[1] * bh;
+        const head = Art.get(won ? 'adults/seller2' : 'adults/seller1');
+        if (head) ctx.drawImage(head, nx - 25, ny - 46, 50, 50 * (head.naturalHeight / head.naturalWidth));
+      }
+    }
+    // Toilet / bucket: pee level rises in the bowl
+    ctx.drawImage(g.img, g.x, g.y, g.w, g.h);
+    if (level.mode === 'stream' && g.id !== 'goals2/toilet-full' && t.type !== 'bush') {
+      const ratio = Math.min(1, streamHits / level.streamGoal);
+      if (ratio > 0.02) {
+        ctx.save();
+        ctx.globalAlpha = 0.85;
+        ctx.fillStyle = '#facc15';
+        ctx.beginPath();
+        ctx.ellipse(x, g.rimY + 4, (t.w / 2 - 12) * Math.max(0.25, ratio), 5 + 5 * ratio, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+    return true;
+  }
+
+  // ---------- Art: obstacles ----------
+  function obstacleArtId(o) {
+    if (o.style === 'cliff') return null;
+    if (o.style === 'crates') return 'obstacles/crates';
+    if (o.style === 'awning') return 'obstacles/stall';
+    if (o.style === 'table') {
+      if (level.scene === 'market') return 'obstacles/stand';
+      if (level.scene === 'mookata') return 'obstacles/steel';
+      return 'obstacles/table';
+    }
+    const l = o.label || '';
+    if (l.includes('ตู้')) return 'obstacles/wardrobe';
+    if (l.includes('รั้ว')) return 'obstacles/fence';
+    if (l.includes('เคาน์เตอร์')) return 'obstacles/counter';
+    return null;
+  }
+  function drawObstacleArt(o) {
+    if (!Art.enabled()) return false;
+    const id = obstacleArtId(o);
+    const img = id ? Art.get(id) : null;
+    if (!img) return false;
+    if (o.style === 'awning') {
+      // meatball cart under the bouncy canopy; the canopy itself is drawn live (it sags when hit)
+      const sw = o.w + 6, sh = sw * (img.naturalHeight / img.naturalWidth);
+      drawShadow(o.x + o.w / 2, GROUND_Y + 2, o.w * 0.5, 8, 0.22);
+      ctx.save();
+      // hide the cart's own roof under our canopy line
+      ctx.beginPath(); ctx.rect(o.x - 20, o.y + o.h - 4, o.w + 40, GROUND_Y - o.y + 10); ctx.clip();
+      Art.drawAt(ctx, img, o.x + o.w / 2, GROUND_Y + 2, sw, Math.max(sh, GROUND_Y - o.y + 6), 0.5, 1);
+      ctx.restore();
+      return true;
+    }
+    drawShadow(o.x + o.w / 2, GROUND_Y + 2, o.w * 0.55, 9, 0.22);
+    ctx.drawImage(img, o.x, o.y, o.w, o.h + 2);
+    return true;
+  }
+  // Canopy that sags for a moment after a bounce
+  let canopySagT = 0;
+  function drawCanopies() {
+    for (const o of level.obstacles) {
+      if (o.style !== 'awning') continue;
+      const img = canopySagT > 0 ? (Art.get('obstacles/canopy-sag') || Art.get('obstacles/sag')) : Art.get('obstacles/canopy');
+      if (!img) continue;
+      const w = o.w + 16, h = w * (img.naturalHeight / img.naturalWidth);
+      const squash = canopySagT > 0 ? 1 + Math.sin(canopySagT * 30) * 0.06 : 1;
+      ctx.drawImage(img, o.x - 8, o.y - 6, w, h * squash);
+    }
+  }
+
+  function drawTarget() {
+    const t = level.target;
+    const x = targetX;
+    const y = t.y;
+    ctx.save();
+
+    const elevated = t.y < GROUND_Y - 80;
+    const artDone = drawTargetArt(t, x, y, elevated);
+    if (!artDone) {
+    // Contact shadow (on table top if elevated)
+    if (elevated) drawShadow(x, t.y + (t.type === 'bowl' ? 38 : 14), t.w * 0.5, 6, 0.22);
+    else drawShadow(x, GROUND_Y + 3, t.w * 0.56, 11, 0.24);
+
+    // Roomba base if moving on the floor!
+    if (t.moving && !elevated) {
+      const rg = ctx.createLinearGradient(x - 58, GROUND_Y - 26, x + 58, GROUND_Y);
+      rg.addColorStop(0, '#475569');
+      rg.addColorStop(1, '#0f172a');
+      ctx.fillStyle = rg;
+      ctx.strokeStyle = '#1b1d24';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.roundRect(x - 62, GROUND_Y - 26, 124, 26, 13);
+      ctx.fill(); ctx.stroke();
+      // Cute glowing eyes on Roomba!
+      ctx.fillStyle = '#38bdf8';
+      ctx.beginPath();
+      ctx.arc(x - 16, GROUND_Y - 13, 4.5, 0, Math.PI * 2);
+      ctx.arc(x + 16, GROUND_Y - 13, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#4ade80';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(x - 6, GROUND_Y - 11);
+      ctx.quadraticCurveTo(x, GROUND_Y - 6, x + 6, GROUND_Y - 11);
+      ctx.stroke();
+    }
+
+    if (t.type === 'toilet') {
+      // Cute glossy smiling cartoon toilet
+      const tg = ctx.createLinearGradient(x - 45, y - 55, x + 55, y + 40);
+      tg.addColorStop(0, '#ffffff');
+      tg.addColorStop(1, '#e2e8f0');
+      ctx.fillStyle = tg;
+      ctx.strokeStyle = '#1b1d24';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.roundRect(x + 28, y - 62, 36, 92, 10);
+      ctx.fill(); ctx.stroke();
+      ctx.beginPath();
+      ctx.roundRect(x - 36, y + 8, 56, 32, 10);
+      ctx.fill(); ctx.stroke();
+      ctx.beginPath();
+      ctx.ellipse(x - 8, y + 6, 48, 22, 0, 0, Math.PI * 2);
+      ctx.fill(); ctx.stroke();
+      // Fill water meter inside bowl
+      const ratio = Math.min(1, streamHits / level.streamGoal);
+      ctx.fillStyle = '#fde047';
+      ctx.beginPath();
+      ctx.ellipse(x - 8, y + 6, 36 * Math.max(0.2, ratio), 13 * Math.max(0.25, ratio), 0, 0, Math.PI * 2);
+      ctx.fill();
+      // Cute smile on tank!
+      drawCuteFace(x + 46, y - 24, 0.52, ratio > 0.6 ? 'excited' : 'happy', '#1b1d24');
+
+      // Progress bar above toilet
+      ctx.fillStyle = '#e2e8f0';
+      ctx.strokeStyle = '#1b1d24';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.roundRect(x - 45, y - 86, 90, 14, 999);
+      ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#22c55e';
+      ctx.beginPath();
+      ctx.roundRect(x - 43, y - 84, 86 * ratio, 10, 999);
+      ctx.fill();
+    } else if (['bowl', 'tray', 'grill', 'urinal', 'bush', 'bucket'].includes(t.type)) {
+      drawSpecialTarget(t, x, y);
+    } else {
+      const colorMap = {
+        toybox: ['#c084fc', '#7e22ce'],
+        basket: ['#fb923c', '#ea580c'],
+        trashBin: ['#34d399', '#059669'],
+        broomBin: ['#818cf8', '#4f46e5'],
+      };
+      const [cLight, cDark] = colorMap[t.type] || colorMap.basket;
+      const bg = ctx.createLinearGradient(x - t.w / 2, y, x + t.w / 2, y + 40);
+      bg.addColorStop(0, cLight);
+      bg.addColorStop(1, cDark);
+      ctx.fillStyle = bg;
+      ctx.strokeStyle = '#1b1d24';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(x - t.w / 2, y - 10);
+      ctx.lineTo(x + t.w / 2, y - 10);
+      ctx.lineTo(x + t.w / 2 - 14, y + 38);
+      ctx.lineTo(x - t.w / 2 + 14, y + 38);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Specular vertical highlight
+      ctx.fillStyle = 'rgba(255,255,255,0.22)';
+      ctx.beginPath();
+      ctx.moveTo(x - t.w / 2 + 10, y - 6);
+      ctx.lineTo(x - t.w / 2 + 24, y - 6);
+      ctx.lineTo(x - t.w / 2 + 30, y + 34);
+      ctx.lineTo(x - t.w / 2 + 18, y + 34);
+      ctx.closePath();
+      ctx.fill();
+
+      // Cute smiling face on basket/bin!
+      drawCuteFace(x, y + 18, 0.85, phase === 'ended' && playerEmotion === 'win' ? 'excited' : 'happy', '#1b1d24');
+
+      // Rim
+      ctx.fillStyle = '#fff';
+      ctx.beginPath();
+      ctx.ellipse(x, y - 10, t.w / 2 + 3, 12, 0, 0, Math.PI * 2);
+      ctx.fill(); ctx.stroke();
+      ctx.fillStyle = 'rgba(27,29,36,0.28)';
+      ctx.beginPath();
+      ctx.ellipse(x, y - 10, t.w / 2 - 8, 6.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    }
+
+    // Clothes already in the basket peek out over the rim
+    if (basketPile.length) {
+      ctx.save();
+      ctx.font = '26px serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      basketPile.forEach((it, i) => {
+        const ox = ((i % 4) - 1.5) * Math.min(26, t.w / 5);
+        ctx.save();
+        ctx.translate(x + ox, y - 18 - Math.floor(i / 4) * 10);
+        ctx.rotate(((i * 37) % 7 - 3) * 0.12);
+        drawItemIcon(ctx, it, 30);
+        ctx.restore();
+      });
+      ctx.restore();
+    }
+    // Fill meter for pee targets (toilet draws its own)
+    if (level.mode === 'stream' && t.type !== 'toilet') {
+      const ratio = Math.min(1, streamHits / level.streamGoal);
+      ctx.save();
+      ctx.fillStyle = '#e2e8f0'; ctx.strokeStyle = '#1b1d24'; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.roundRect(x - 45, y - 96, 90, 14, 999); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#facc15';
+      ctx.beginPath(); ctx.roundRect(x - 43, y - 94, 86 * ratio, 10, 999); ctx.fill();
+      ctx.restore();
+    }
+
+    // Label pill (above elevated targets, below floor ones)
+    if (elevated) {
+      ctx.save();
+      ctx.translate(0, y - 58 - (GROUND_Y + 9));
+    }
+    ctx.fillStyle = 'rgba(255,253,245,0.92)';
+    ctx.strokeStyle = '#1b1d24';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.roundRect(x - 68, GROUND_Y + 9, 136, 24, 999);
+    ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#1b1d24';
+    ctx.font = '800 13px Kanit, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('🎯 ' + (t.label || ''), x, GROUND_Y + 26);
+    if (elevated) ctx.restore();
+    ctx.restore();
+  }
+
+  function drawSpecialTarget(t, x, y) {
+    ctx.strokeStyle = '#1b1d24';
+    ctx.lineWidth = 4;
+    const hw = t.w / 2;
+    if (t.type === 'bowl') {
+      const bg = ctx.createLinearGradient(x - hw, y, x + hw, y + 38);
+      bg.addColorStop(0, '#e0f2fe'); bg.addColorStop(1, '#38bdf8');
+      ctx.fillStyle = bg;
+      ctx.beginPath();
+      ctx.moveTo(x - hw, y - 10);
+      ctx.bezierCurveTo(x - hw, y + 30, x - hw * 0.4, y + 38, x, y + 38);
+      ctx.bezierCurveTo(x + hw * 0.4, y + 38, x + hw, y + 30, x + hw, y - 10);
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+      drawCuteFace(x, y + 14, 0.75, phase === 'ended' && playerEmotion === 'win' ? 'excited' : 'happy');
+      ctx.fillStyle = '#fff';
+      ctx.beginPath(); ctx.ellipse(x, y - 10, hw + 2, 10, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#fef3c7';
+      ctx.beginPath(); ctx.ellipse(x, y - 9, hw - 8, 5.5, 0, 0, Math.PI * 2); ctx.fill();
+      // Whisk sticking out
+      ctx.font = '30px serif'; ctx.textAlign = 'center';
+      ctx.save(); ctx.translate(x + hw - 10, y - 22); ctx.rotate(0.5); ctx.fillText('🥄', 0, 0); ctx.restore();
+    } else if (t.type === 'tray') {
+      ctx.fillStyle = '#e5e7eb';
+      ctx.beginPath();
+      ctx.moveTo(x - hw, y - 10); ctx.lineTo(x + hw, y - 10);
+      ctx.lineTo(x + hw - 10, y + 12); ctx.lineTo(x - hw + 10, y + 12);
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#fff';
+      ctx.beginPath(); ctx.ellipse(x, y - 10, hw + 2, 9, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      ctx.font = '20px serif'; ctx.textAlign = 'center';
+      ctx.fillText('🪙💵', x, y - 6);
+      // Vendor behind the tray
+      ctx.save();
+      ctx.translate(x + hw * 0.2, y - 82);
+      CharacterStudio.drawHead(ctx, 'mom', 22, phase === 'ended' && playerEmotion === 'win' ? 'win' : 'normal');
+      ctx.restore();
+    } else if (t.type === 'urinal') {
+      // Wall-mounted men's urinal with flush pipe
+      ctx.fillStyle = '#cbd5e1';
+      ctx.fillRect(x + hw * 0.1, y - 110, 8, 70);
+      ctx.strokeRect(x + hw * 0.1, y - 110, 8, 70);
+      const ug = ctx.createLinearGradient(x - hw, y - 40, x + hw, y + 50);
+      ug.addColorStop(0, '#ffffff'); ug.addColorStop(1, '#cbd5e1');
+      ctx.fillStyle = ug;
+      ctx.beginPath();
+      ctx.moveTo(x - hw, y - 40);
+      ctx.quadraticCurveTo(x, y - 56, x + hw, y - 40);
+      ctx.lineTo(x + hw, y + 30);
+      ctx.quadraticCurveTo(x, y + 62, x - hw, y + 30);
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#94a3b8';
+      ctx.beginPath(); ctx.ellipse(x - 4, y + 6, hw * 0.62, 26, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      const ratio = Math.min(1, streamHits / level.streamGoal);
+      ctx.fillStyle = 'rgba(250,204,21,0.8)';
+      ctx.beginPath(); ctx.ellipse(x - 4, y + 22, hw * 0.5 * Math.max(0.15, ratio), 8 * Math.max(0.2, ratio), 0, 0, Math.PI * 2); ctx.fill();
+      drawCuteFace(x + 4, y - 22, 0.6, phase === 'ended' && playerEmotion === 'win' ? 'excited' : 'happy');
+      ctx.fillStyle = '#93c5fd';
+      ctx.beginPath(); ctx.arc(x - 4, y + 26, 4, 0, Math.PI * 2); ctx.fill(); // deodorizer ball
+    } else if (t.type === 'bush') {
+      const sway = Math.sin(time * 2) * 3;
+      for (const [ox, oy, r, col] of [[-hw * 0.6, 10, hw * 0.5, '#15803d'], [hw * 0.55, 12, hw * 0.48, '#15803d'], [0, -10, hw * 0.62, '#22c55e'], [-hw * 0.3, 0, hw * 0.45, '#16a34a'], [hw * 0.28, -2, hw * 0.45, '#16a34a']]) {
+        ctx.fillStyle = col;
+        ctx.beginPath(); ctx.arc(x + ox + sway * (oy < 0 ? 1 : 0.4), y + oy + 12, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      }
+      for (const [ox, oy] of [[-30, -8], [22, -20], [38, 14], [-8, 18]]) {
+        ctx.fillStyle = '#f472b6';
+        ctx.beginPath(); ctx.arc(x + ox, y + oy + 6, 5, 0, Math.PI * 2); ctx.fill();
+      }
+      drawCuteFace(x, y + 14, 0.75, phase === 'ended' && playerEmotion === 'win' ? 'excited' : 'happy');
+    } else if (t.type === 'bucket') {
+      const bg = ctx.createLinearGradient(x - hw, y, x + hw, y + 30);
+      bg.addColorStop(0, '#e2e8f0'); bg.addColorStop(1, '#64748b');
+      ctx.fillStyle = bg;
+      ctx.beginPath();
+      ctx.moveTo(x - hw, y - 10); ctx.lineTo(x + hw, y - 10);
+      ctx.lineTo(x + hw - 12, y + 40); ctx.lineTo(x - hw + 12, y + 40);
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+      ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(x, y - 10, hw * 0.95, Math.PI * 1.05, Math.PI * 1.95); ctx.stroke(); // handle
+      ctx.lineWidth = 4;
+      ctx.fillStyle = '#f8fafc';
+      ctx.beginPath(); ctx.ellipse(x, y - 10, hw + 2, 10, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      const ratio = Math.min(1, streamHits / level.streamGoal);
+      ctx.fillStyle = 'rgba(250,204,21,0.85)';
+      ctx.beginPath(); ctx.ellipse(x, y - 9, (hw - 6) * Math.max(0.2, ratio), 6 * Math.max(0.3, ratio), 0, 0, Math.PI * 2); ctx.fill();
+      drawCuteFace(x, y + 16, 0.75, phase === 'ended' && playerEmotion === 'win' ? 'excited' : 'happy');
+    } else if (t.type === 'grill') {
+      // Clay charcoal stove + domed grill
+      ctx.fillStyle = '#9a3412';
+      ctx.beginPath(); ctx.roundRect(x - hw * 0.7, y - 2, hw * 1.4, 16, 6); ctx.fill(); ctx.stroke();
+      const glow = 0.5 + 0.5 * Math.sin(time * 5);
+      ctx.fillStyle = `rgba(249,115,22,${0.5 + glow * 0.4})`;
+      ctx.fillRect(x - hw * 0.5, y + 2, hw, 6);
+      ctx.fillStyle = '#94a3b8';
+      ctx.beginPath(); ctx.ellipse(x, y - 10, hw + 2, 12, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#475569';
+      ctx.beginPath(); ctx.ellipse(x, y - 13, hw * 0.45, 7, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      ctx.strokeStyle = 'rgba(27,29,36,0.5)'; ctx.lineWidth = 1.5;
+      for (let k = -3; k <= 3; k++) { ctx.beginPath(); ctx.moveTo(x + k * 9, y - 20); ctx.lineTo(x + k * 12, y - 2); ctx.stroke(); }
+      // Soup moat
+      ctx.strokeStyle = '#f59e0b'; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.ellipse(x, y - 8, hw - 4, 9, 0, 0, Math.PI); ctx.stroke();
+      ctx.font = '22px serif'; ctx.textAlign = 'center';
+      ctx.fillText('🥬', x - hw + 8, y - 12);
+    }
+  }
+
+  function drawCoins() {
+    for (const c of coins) {
+      if (c.taken) continue;
+      const bob = Math.sin(time * 4 + c.x * 0.05) * 6;
+      const spin = Math.cos(time * 3.5 + c.x * 0.04);
+      const scaleX = Math.max(0.28, Math.abs(spin));
+      ctx.save();
+      ctx.translate(c.x, c.y + bob);
+      // Soft halo glow
+      ctx.fillStyle = 'rgba(250,204,21,0.26)';
+      ctx.beginPath();
+      ctx.arc(0, 0, 22, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.scale(scaleX, 1);
+      const cg = ctx.createRadialGradient(-5, -5, 2, 0, 0, 16);
+      cg.addColorStop(0, '#fef9c3');
+      cg.addColorStop(0.65, '#facc15');
+      cg.addColorStop(1, '#d97706');
+      ctx.fillStyle = cg;
+      ctx.strokeStyle = '#1b1d24';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(0, 0, 15, 0, Math.PI * 2);
+      ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#92400e';
+      ctx.font = '800 16px Kanit, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('฿', 0, 6);
+      ctx.restore();
+    }
+  }
+
+  function drawPlayer() {
+    if (Art.enabled() && drawHeroArt()) return;
+    // Hand-drawn body in the same style as the hero art (used while undressing, and as fallback)
+    const px = level.playerX;
+    const py = playerBaseY();
+    const peeing = level.mode === 'stream';
+    const bob = Math.sin(time * 3.4) * 2;
+    const INK = '#1b1d24', SKIN = '#f8c79b', SKIN_D = '#e9a877', TEAL = '#16a394', NAVY = '#2b2d6e';
+    const ud = undress;
+    const ut = ud ? Math.min(1, ud.t) : 0;
+    const shirtOn = !outfit || outfit.shirt;
+    const pantsOn = !outfit || outfit.pants || peeing;
+    ctx.save();
+    drawShadow(px, py + 2, 36, 9, 0.24);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    let lean = phase === 'aim' && !peeing ? -((angleDeg - 20) * 0.004) : 0;
+    let hop = 0;
+    if (ud && ud.item === 'pants') hop = -Math.abs(Math.sin(ut * Math.PI * 3)) * 14;
+    if (ud && ud.item === 'sock') lean = Math.sin(ut * Math.PI) * 0.4;
+    if (phase === 'ended' && playerEmotion === 'win') hop = -Math.abs(Math.sin(time * 6)) * 10;
+    ctx.translate(px, py + hop);
+    ctx.rotate(lean);
+
+    const limb = (x1, y1, x2, y2, w, col) => {
+      ctx.strokeStyle = INK; ctx.lineWidth = w + 5;
+      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+      ctx.strokeStyle = col; ctx.lineWidth = w;
+      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+    };
+    const hipY = -56 + bob;
+    const liftL = ud && ud.item === 'pants' ? -14 : 0; // hopping on one leg
+    const footL = { x: -14, y: -6 + liftL }, footR = { x: 14, y: -6 };
+
+    // Legs
+    limb(-10, hipY, footL.x, footL.y - 6, 12, SKIN);
+    limb(10, hipY, footR.x, footR.y - 6, 12, SKIN);
+    // Feet: striped socks / bare / sneakers
+    const foot = (f, kind) => {
+      ctx.lineWidth = 3.5; ctx.strokeStyle = INK;
+      if (kind === 'sock') {
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath(); ctx.roundRect(f.x - 9, f.y - 16, 22, 20, 7); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = TEAL; ctx.fillRect(f.x - 7, f.y - 12, 17, 3); ctx.fillRect(f.x - 7, f.y - 7, 17, 3);
+      } else if (kind === 'bare') {
+        ctx.fillStyle = SKIN;
+        ctx.beginPath(); ctx.ellipse(f.x + 2, f.y - 3, 12, 7, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      } else {
+        ctx.fillStyle = '#f28c28';
+        ctx.beginPath(); ctx.roundRect(f.x - 10, f.y - 10, 26, 14, 7); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#fff3d6'; ctx.fillRect(f.x - 8, f.y, 22, 3);
+      }
+    };
+    if (outfit) {
+      foot(footL, outfit.socks >= 2 ? 'sock' : 'bare');
+      foot(footR, outfit.socks >= 1 ? 'sock' : 'bare');
+    } else { foot(footL, 'shoe'); foot(footR, 'shoe'); }
+
+    // Underwear
+    if (outfit && outfit.undies) {
+      ctx.fillStyle = '#38bdf8'; ctx.strokeStyle = INK; ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.moveTo(-20, hipY - 6); ctx.lineTo(20, hipY - 6); ctx.lineTo(16, hipY + 10); ctx.lineTo(4, hipY + 14);
+      ctx.lineTo(-4, hipY + 14); ctx.lineTo(-16, hipY + 10); ctx.closePath(); ctx.fill(); ctx.stroke();
+      ctx.strokeStyle = '#fff'; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.moveTo(-18, hipY - 2); ctx.lineTo(18, hipY - 2); ctx.stroke();
+    }
+    // Shorts (navy with white side stripes, matching the hero art)
+    if (pantsOn) {
+      ctx.fillStyle = NAVY; ctx.strokeStyle = INK; ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(-23, hipY - 10); ctx.lineTo(23, hipY - 10); ctx.lineTo(25, hipY + 24); ctx.lineTo(3, hipY + 24);
+      ctx.lineTo(0, hipY + 10); ctx.lineTo(-3, hipY + 24); ctx.lineTo(-25, hipY + 24); ctx.closePath();
+      ctx.fill(); ctx.stroke();
+      ctx.strokeStyle = '#fff'; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.moveTo(-20, hipY - 6); ctx.lineTo(-21, hipY + 21); ctx.moveTo(20, hipY - 6); ctx.lineTo(21, hipY + 21); ctx.stroke();
+    }
+    // Towel wrap
+    if (outfit && outfit.towel) {
+      const k = ud && ud.item === 'undies' ? Math.min(1, ut / 0.3) : 1;
+      ctx.save();
+      ctx.translate(0, hipY + 4);
+      ctx.scale(k, 1);
+      ctx.fillStyle = '#f8fafc'; ctx.strokeStyle = INK; ctx.lineWidth = 3.5;
+      ctx.beginPath(); ctx.roundRect(-27, -16, 54, 40, 9); ctx.fill(); ctx.stroke();
+      ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 3;
+      for (const yy of [-5, 9]) { ctx.beginPath(); ctx.moveTo(-24, yy); ctx.lineTo(24, yy); ctx.stroke(); }
+      ctx.strokeStyle = INK; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.moveTo(12, -14); ctx.lineTo(18, 20); ctx.stroke();
+      ctx.restore();
+    }
+
+    // Torso
+    const tTop = -116 + bob;
+    ctx.strokeStyle = INK; ctx.lineWidth = 4.5;
+    ctx.fillStyle = shirtOn ? TEAL : SKIN;
+    ctx.beginPath(); ctx.roundRect(-25, tTop, 50, 62, 16); ctx.fill(); ctx.stroke();
+    if (shirtOn) {
+      // sleeves + lightning bolt
+      ctx.fillStyle = TEAL;
+      ctx.beginPath(); ctx.roundRect(-33, tTop + 2, 16, 20, 7); ctx.roundRect(17, tTop + 2, 16, 20, 7); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#facc15'; ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(4, tTop + 12); ctx.lineTo(-8, tTop + 34); ctx.lineTo(0, tTop + 34); ctx.lineTo(-5, tTop + 52);
+      ctx.lineTo(10, tTop + 27); ctx.lineTo(2, tTop + 27); ctx.closePath(); ctx.fill(); ctx.stroke();
+    } else {
+      ctx.strokeStyle = SKIN_D; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(-8, tTop + 22, 6, 0.2, Math.PI - 0.2); ctx.arc(8, tTop + 22, 6, 0.2, Math.PI - 0.2); ctx.stroke();
+      ctx.fillStyle = INK; ctx.beginPath(); ctx.arc(0, tTop + 44, 2, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // Arms
+    const rad = (angleDeg * Math.PI) / 180;
+    let handX, handY;
+    const shL = { x: -22, y: tTop + 10 }, shR = { x: 22, y: tTop + 10 };
+    const hand = (x, y) => { ctx.fillStyle = SKIN; ctx.strokeStyle = INK; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(x, y, 8, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); };
+    if (peeing) {
+      handX = 10; handY = hipY + 4;
+      limb(shL.x, shL.y, -2, hipY + 2, 10, SKIN); limb(shR.x, shR.y, 12, hipY + 4, 10, SKIN);
+      hand(-2, hipY + 2); hand(12, hipY + 4);
+    } else if (ud && ud.item === 'shirt' && ut < 0.55) {
+      limb(shL.x, shL.y, -16, tTop - 64, 10, SKIN); limb(shR.x, shR.y, 16, tTop - 64, 10, SKIN);
+      hand(-16, tTop - 64); hand(16, tTop - 64);
+      handX = 16; handY = tTop - 64;
+    } else {
+      handX = 9 + Math.cos(rad) * 40;
+      handY = -88 + bob - Math.sin(rad) * 40;
+      const down = ud && (ud.item === 'pants' || ud.item === 'sock' || ud.item === 'undies');
+      limb(shL.x, shL.y, down ? -18 : -30, down ? hipY + 8 : tTop + 50, 10, SKIN);
+      hand(down ? -18 : -30, down ? hipY + 8 : tTop + 50);
+      limb(shR.x, shR.y, handX, handY, 10, SKIN);
+      hand(handX, handY);
+    }
+
+    // Head (custom photo or preset)
+    ctx.save();
+    ctx.translate(0, tTop - 24 + bob * 0.3);
+    const emo = peeing && phase === 'streaming' ? 'win' : playerEmotion;
+    CharacterStudio.drawHead(ctx, 'player', 30, emo);
+    ctx.restore();
+
+    // Garment flying off the body during the undress animation
+    if (ud) {
+      let sx = 0, sy = -84, ex = handX, ey = handY, mx = 0, my = -190;
+      if (ud.item === 'pants') { sy = -40; my = -8; }
+      if (ud.item === 'sock') { sx = 14; sy = -10; mx = 26; my = -34; }
+      if (ud.item === 'undies') { sy = -50; my = -8; }
+      const a0 = ud.item === 'undies' ? 0.35 : 0;
+      if (ut >= a0) {
+        const u = (ut - a0) / (1 - a0);
+        let ix, iy;
+        if (u < 0.5) { const k = u / 0.5; ix = sx + (mx - sx) * k; iy = sy + (my - sy) * k; }
+        else { const k = (u - 0.5) / 0.5; ix = mx + (ex - mx) * k; iy = my + (ey - my) * k; }
+        ctx.save();
+        ctx.translate(ix, iy);
+        ctx.rotate(Math.sin(ut * 10) * 0.3);
+        drawItemIcon(ctx, ud.item, (PROJECTILE_TYPES[ud.item].radius || 18) * 2.2);
+        ctx.restore();
+      }
+    }
+    ctx.restore();
+
+    // Name tag pill
+    const pname = CharacterStudio.get('player').name;
+    ctx.save();
+    ctx.fillStyle = 'rgba(255,253,245,0.92)';
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.roundRect(px - 36, py + 10, 72, 22, 999); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = INK;
+    ctx.font = '700 12px Kanit, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(pname, px, py + 25);
+    ctx.restore();
+  }
+
+  // ---------- Art: characters ----------
+  // Body image anchored bottom-centre at the origin, head placed on its neck point.
+  function drawBodyWithHead(bodyId, w, slot, headR, emotion, opts = {}) {
+    const img = Art.get(bodyId);
+    if (!img) return false;
+    const h = w * (img.naturalHeight / img.naturalWidth);
+    const flip = !!opts.flip;
+    ctx.save();
+    if (opts.rot) ctx.rotate(opts.rot);
+    ctx.save();
+    if (flip) ctx.scale(-1, 1);
+    ctx.drawImage(img, -w / 2, -h, w, h);
+    ctx.restore();
+    const nk = Art.neck(bodyId);
+    if (nk && slot) {
+      let nx = -w / 2 + nk[0] * w;
+      if (flip) nx = -nx;
+      const ny = -h + nk[1] * h;
+      ctx.save();
+      ctx.translate(nx + (opts.headDx || 0), ny - headR * (opts.chin != null ? opts.chin : 0.8) + (opts.headDy || 0));
+      if (opts.headRot) ctx.rotate(opts.headRot);
+      CharacterStudio.drawHead(ctx, slot, headR, emotion);
+      ctx.restore();
+    }
+    ctx.restore();
+    return true;
+  }
+
+  // Undress levels: which strip body matches the clothes still on
+  function stripPose() {
+    if (!outfit) return null;
+    if (undress && undress.item === 'shirt' && undress.t < 0.75) return 'strip-pull';
+    if (outfit.towel) return 'strip-towel';
+    if (!outfit.pants) return 'strip-underwear';
+    if (!outfit.shirt) return 'strip-shirtless';
+    return null; // fully dressed (socks-only level) → normal poses
+  }
+  // The garment that just came off flies from the body to the hand (art mode)
+  function drawUndressGarmentArt(px, py) {
+    const ud = undress;
+    const ut = Math.min(1, ud.t);
+    const a0 = ud.item === 'undies' ? 0.35 : ud.item === 'shirt' ? 0.55 : 0;
+    if (ut < a0) return;
+    const hand = getHandPos();
+    let sx = 0, sy = -84, mx = 0, my = -190;
+    if (ud.item === 'shirt') { sy = -120; my = -170; }
+    if (ud.item === 'pants') { sy = -40; my = -8; }
+    if (ud.item === 'sock') { sx = 14; sy = -10; mx = 26; my = -34; }
+    if (ud.item === 'undies') { sy = -50; my = -8; }
+    const u = (ut - a0) / (1 - a0);
+    let ix, iy;
+    if (u < 0.5) { const k = u / 0.5; ix = px + sx + (mx - sx) * k; iy = py + sy + (my - sy) * k; }
+    else { const k = (u - 0.5) / 0.5; ix = px + mx + (hand.x - px - mx) * k; iy = py + my + (hand.y - py - my) * k; }
+    ctx.save();
+    ctx.translate(ix, iy);
+    ctx.rotate(Math.sin(ut * 10) * 0.3);
+    drawItemIcon(ctx, ud.item, (PROJECTILE_TYPES[ud.item].radius || 18) * 2.2);
+    ctx.restore();
+  }
+  function heroRunOffset() {
+    if (!(heroRunT > 0.35) || !Art.enabled() || !Art.get('hero/walk1')) return 0;
+    return -Math.min(110, (heroRunT - 0.35) * 260);
+  }
+  function heroPose() {
+    if (level.mode === 'stream' && phase !== 'ended' && Art.get('hero/pee')) return 'pee';
+    const strip = stripPose();
+    if (strip && Art.get('hero/' + strip)) return strip;
+    if (phase === 'ended') return playerEmotion === 'win' ? 'win' : (momState.caught ? 'hit' : 'shock');
+    if (phase === 'scold') return 'shock';
+    if (level.mode === 'stream') return 'idle';
+    if (throwPoseT > 0) return 'throw';
+    if (pull.active && pull.valid) return 'aim';
+    if (shockPoseT > 0) return 'shock';
+    return 'idle';
+  }
+  function drawHeroArt() {
+    const pose = heroPose();
+    // Caught: run away in panic (4-frame walk cycle, faster), body only — the game is already over
+    let runDx = 0, runFlip = false;
+    let id = 'hero/' + pose;
+    if (pose === 'hit' && heroRunOffset() < 0) {
+      id = 'hero/walk' + (1 + Math.floor(heroRunT * 14) % 4);
+      runFlip = true;
+      runDx = heroRunOffset();
+    }
+    const img = Art.get(id);
+    const sp = Art.sprite(id);
+    if (!img || !sp) return false;
+    const [w, h] = Art.unitSize(id, img);
+    const px = level.playerX + runDx, py = playerBaseY();
+    drawShadow(px + (pose === 'hit' && !runFlip ? -20 : 0), py + 2, pose === 'aim' || pose === 'throw' ? 50 : 34, 9, 0.24);
+    let sy = 1, sx = 1, rot = 0, hop = 0;
+    if (pose === 'idle') { sy = 1 + Math.sin(time * 3.4) * 0.015; }
+    if (pose === 'aim') { rot = -(angleDeg - 35) * 0.003 - pull.power * 0.06; sx = 1 - pull.power * 0.04; }
+    if (pose === 'win') hop = -Math.abs(Math.sin(time * 6)) * 10;
+    if (pose === 'shock') sx = 1 + Math.sin(time * 40) * 0.01;
+    if (pose === 'hit') { rot = runFlip ? 0 : -0.15; hop = runFlip ? -Math.abs(Math.sin(heroRunT * 14)) * 5 : -8; }
+    if (pose.startsWith('strip')) {
+      // the strip bodies have one pose each: lean them for aim / throw / win so the throw still reads
+      sy = 1 + Math.sin(time * 3.4) * 0.015;
+      if (pose === 'strip-pull') { sx = 1 + Math.sin(time * 18) * 0.02; }
+      else if (phase === 'ended' && playerEmotion === 'win') hop = -Math.abs(Math.sin(time * 6)) * 10;
+      else if (throwPoseT > 0) rot = 0.1 * (throwPoseT / 0.38);
+      else if (pull.active && pull.valid) { rot = -0.05 - pull.power * 0.07; sx = 1 - pull.power * 0.04; }
+      else if (shockPoseT > 0 || (phase === 'ended' && playerEmotion !== 'win')) sx = 1 + Math.sin(time * 40) * 0.012;
+    }
+    if (pose === 'pee') sy = 1 + Math.sin(time * 2.2) * 0.008;
+    ctx.save();
+    ctx.translate(px, py + hop);
+    if (runFlip) ctx.scale(-1, 1);
+    ctx.rotate(rot);
+    ctx.scale(sx, sy);
+    ctx.drawImage(img, -w / 2, -h, w, h);
+    // Pee stream leaves the shorts (cartoon, nothing explicit) — only for the front-facing fallback pose
+    if (pose !== 'pee' && level.mode === 'stream' && phase === 'streaming') {
+      const hand = getHandPos();
+      ctx.strokeStyle = '#facc15'; ctx.lineWidth = 6; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(4, -46); ctx.quadraticCurveTo(16, -60, hand.x + 6 - px, hand.y - py); ctx.stroke();
+    }
+    const nk = Art.neck(id) || [0.5, 0];
+    const ended = phase === 'ended';
+    const emo = pose === 'win' || (ended && playerEmotion === 'win') ? 'win'
+      : pose === 'shock' || pose === 'hit' || (ended && pose.startsWith('strip')) ? 'shock'
+      : level.mode === 'stream' && phase === 'streaming' ? 'win'
+      : playerEmotion === 'shock' ? 'shock' : 'normal';
+    ctx.save();
+    // pull pose: the head pops out of the shirt collar a little later
+    const pullDy = pose === 'strip-pull' ? Math.max(0, 0.45 - (undress ? undress.t : 1)) * 30 : 0;
+    ctx.translate(-w / 2 + nk[0] * w, -h + nk[1] * h - 24 + pullDy);
+    ctx.rotate(pose === 'aim' ? -0.08 : pose === 'hit' ? -0.5 : pose === 'throw' ? 0.12 : pose === 'pee' ? -0.12 + Math.sin(time * 1.3) * 0.04 : Math.sin(time * 1.7) * 0.03);
+    CharacterStudio.drawHead(ctx, 'player', 30, emo);
+    ctx.restore();
+    ctx.restore();
+    if (undress) drawUndressGarmentArt(px, py);
+    // Name tag pill
+    const pname = CharacterStudio.get('player').name;
+    ctx.save();
+    ctx.fillStyle = 'rgba(255,253,245,0.92)';
+    ctx.strokeStyle = '#1b1d24';
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.roundRect(px - 36, py + 10, 72, 22, 999); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#1b1d24';
+    ctx.font = '700 12px Kanit, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(pname, px, py + 25);
+    ctx.restore();
+    return true;
+  }
+
+  // Restroom auntie (pee-2): her own body + face art, mop instead of a slipper
+  function isJanitor() { return !!(level.mom && (level.mom.kind === 'janitor' || level.mom.name === 'ป้าแม่บ้าน')); }
+  function drawJanitorArt(stepBob) {
+    const st = momState.state;
+    let body = 'npc/janitor-walk', face = 'adults/janitor-face', flip = false, rot = 0;
+    if (momState.slipper || (phase === 'ended' && momState.caught) || phase === 'scold') { body = 'npc/janitor-angry'; face = 'adults/janitor-face-furious'; }
+    else if (st === 'watching') { body = 'npc/janitor-watch'; face = 'adults/janitor-face-suspicious'; }
+    else if (st === 'leaving') { flip = true; rot = Math.sin(time * 12) * 0.04; }
+    else rot = Math.sin(time * 12) * 0.04;
+    const img = Art.get(body), fimg = Art.get(face);
+    if (!img || !fimg) return false;
+    const H = 132, w = H * (img.naturalWidth / img.naturalHeight);
+    drawShadow(0, 2, 40, 10, 0.24);
+    ctx.save();
+    ctx.translate(0, -stepBob * 0.6);
+    ctx.rotate(rot);
+    if (flip) ctx.scale(-1, 1);
+    ctx.drawImage(img, -w / 2, -H, w, H);
+    const nk = Art.neck(body) || [0.5, 0];
+    const fw = 60, fh = fw * (fimg.naturalHeight / fimg.naturalWidth);
+    const nx = -w / 2 + nk[0] * w, ny = -H + nk[1] * H;
+    const tilt = st === 'watching' ? -0.12 + Math.sin(time * 2) * 0.05 : Math.sin(time * 6) * 0.04;
+    ctx.translate(nx, ny + 8);
+    ctx.rotate(tilt);
+    ctx.drawImage(fimg, -fw / 2, -fh, fw, fh);
+    ctx.restore();
+    return true;
+  }
+  function drawMomArt(stepBob) {
+    if (!Art.enabled()) return false;
+    if (isJanitor()) return drawJanitorArt(stepBob);
+    const st = momState.state;
+    let body = 'mom/walk', emo = 'normal', flip = false, rot = 0;
+    if (momState.slipper || (phase === 'ended' && momState.caught)) { body = momState.slipper ? 'mom/throw' : 'mom/angry'; emo = 'yell'; flip = true; }
+    else if (phase === 'scold') { body = 'mom/angry'; emo = 'yell'; }
+    else if (st === 'watching') { body = 'mom/watch'; emo = 'watch'; }
+    else if (st === 'leaving') { body = 'mom/walk'; flip = true; rot = Math.sin(time * 12) * 0.02; }
+    else { rot = Math.sin(time * 12) * 0.02; }
+    // walking: 4-frame cycle (falls back to the single walk pose until the frames load)
+    if (body === 'mom/walk') {
+      const f = 'mom/walk' + (1 + Math.floor(time * 8) % 4);
+      if (Art.get(f)) body = f;
+    }
+    const img = Art.get(body);
+    if (!img) return false;
+    drawShadow(0, 2, 40, 10, 0.24);
+    const w = 120 * (img.naturalWidth / 357);
+    ctx.save();
+    ctx.translate(0, -stepBob * 0.6);
+    const ok = drawBodyWithHead(body, w, 'mom', 28, emo, { flip, rot, chin: 0.72 });
+    ctx.restore();
+    return ok;
+  }
+
+  function drawSleeperArt() {
+    const sl = level.sleeper;
+    if (!Art.enabled() || !sl) return false;
+    const kind = sl.kind || 'dad';
+    const breathe = Math.sin(time * 2.2);
+    if (kind === 'dad') {
+      const body = sleeperAwake ? 'npc/wake' : 'npc/sleep';
+      const img = Art.get(body);
+      if (!img) return false;
+      const w = sl.artW || sl.w;
+      const cx = sl.x + sl.w / 2;
+      drawShadow(cx, GROUND_Y + 2, w * 0.45, 10, 0.24);
+      ctx.save();
+      ctx.translate(cx, GROUND_Y + 4);
+      if (sleeperAwake) ctx.translate(Math.sin(time * 40) * 2, 0);
+      else ctx.scale(1, 1 + breathe * 0.012);
+      drawBodyWithHead(body, w, 'dad', 26, sleeperAwake ? 'angry' : 'sleep',
+        sleeperAwake ? { chin: 0.7 } : { headRot: -0.9, chin: 0.45, headDx: -12, headDy: 4 });
+      ctx.restore();
+      return true;
+    }
+    // Boss at his desk: types, sips coffee now and then, jumps up when hit
+    const cyc = (time % 6) / 6;
+    const body = sleeperAwake ? 'npc/stand' : cyc > 0.72 ? 'npc/coffee' : 'npc/typing';
+    const img = Art.get(body);
+    if (!img) return false;
+    const w = sl.artW || sl.w + 30;
+    const cx = sl.x + sl.w / 2;
+    drawShadow(cx, GROUND_Y + 2, w * 0.5, 10, 0.24);
+    ctx.save();
+    ctx.translate(cx, GROUND_Y + 4);
+    if (!sleeperAwake && body === 'npc/typing') ctx.translate(0, Math.abs(Math.sin(time * 14)) * -1);
+    drawBodyWithHead(body, w, 'boss', 26, sleeperAwake ? 'angry' : 'normal', { chin: 0.75 });
+    ctx.restore();
+    return true;
+  }
+
+  function drawCatArt() {
+    if (!Art.enabled() || !level.cat) return false;
+    const cx = level.cat.x, cy = catState.y;
+    const cfg = CharacterStudio.get('cat');
+    const fullBody = cfg.mode !== 'photo' && cfg.preset === 'orange';
+    const c = level.cat;
+    const cyc = ((time + (c.phase || 0)) % c.period) / c.period;
+    let pose = 'pets/idle';
+    if (catSwipeT > 0) pose = 'pets/swipe';
+    else if (catState.jumping) pose = 'pets/jump';
+    else if (cyc < 0.25) pose = 'pets/crouch';
+    const hRatio = Math.max(0.28, 1 - (c.baseY - cy) / 300);
+    drawShadow(cx, GROUND_Y + 2, 36 * hRatio, 9 * hRatio, 0.24 * hRatio);
+    ctx.save();
+    ctx.translate(cx, cy + 42);
+    if (fullBody) {
+      const img = Art.get(pose);
+      if (!img) { ctx.restore(); return false; }
+      const hgt = pose === 'pets/jump' ? 96 : pose === 'pets/crouch' ? 66 : 84;
+      const w = hgt * (img.naturalWidth / img.naturalHeight);
+      ctx.scale(-1, 1); // art faces right, the cat watches the player on the left
+      ctx.drawImage(img, -w / 2, -hgt, w, hgt);
+    } else {
+      // headless cat body + the chosen face / uploaded photo
+      const squash = cyc < 0.25 && !catState.jumping ? 0.88 : 1;
+      ctx.scale(1, squash);
+      if (!drawBodyWithHead('pets/cat-body', 86, 'cat', 23, catState.jumping ? 'shock' : 'normal', { flip: true, chin: 0.2, headDx: -6 })) { ctx.restore(); return false; }
+    }
+    ctx.restore();
+    if (!catState.jumping && cyc < 0.25) {
+      ctx.save();
+      ctx.fillStyle = 'rgba(255,253,245,0.95)'; ctx.strokeStyle = '#1b1d24'; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.roundRect(cx - 34, cy - 74, 68, 22, 999); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#1b1d24'; ctx.font = '800 12px Kanit, sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText('ย่อตัว!', cx, cy - 58);
+      ctx.restore();
+    }
+    return true;
+  }
+
+  function drawBirdArt() {
+    if (!Art.enabled() || !level.bird) return false;
+    const cfg = CharacterStudio.get('bird');
+    const fullBody = cfg.mode !== 'photo' && cfg.preset === 'pigeon';
+    const fly = 'pets/bird-fly' + (1 + Math.floor(time * 10) % 4);
+    const useFly = !birdState.hit && Art.get(fly);
+    const frames = ['pets/up', 'pets/level', 'pets/down', 'pets/level'];
+    const pose = birdState.hit ? 'pets/stunned' : useFly ? fly : frames[Math.floor(time * 10) % 4];
+    ctx.save();
+    ctx.translate(birdState.x, birdState.y + 30);
+    if (birdState.dir < 0) ctx.scale(-1, 1);
+    let ok = false;
+    if (fullBody) {
+      const img = Art.get(pose);
+      if (img) {
+        const w = useFly ? 118 : 92, h = w * (img.naturalHeight / img.naturalWidth);
+        ctx.drawImage(img, -w / 2, -h + 10, w, h);
+        ok = true;
+      }
+    } else {
+      ok = drawBodyWithHead('pets/bird-body', 74, 'bird', 20, birdState.hit ? 'shock' : 'normal', { chin: 0.3 });
+    }
+    ctx.restore();
+    return ok;
+  }
+
+  // Clothes that missed lie on the floor; puddles from the pee levels
+  function drawFloorStuff() {
+    for (const p of puddles) {
+      ctx.save();
+      ctx.fillStyle = 'rgba(250,204,21,0.55)';
+      ctx.strokeStyle = 'rgba(202,138,4,0.6)';
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.ellipse(p.x, p.y, p.r, Math.max(3, p.r * 0.28), 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      ctx.restore();
+    }
+    for (const c of floorPile) {
+      ctx.save();
+      ctx.translate(c.x, GROUND_Y - 10);
+      ctx.rotate(c.rot);
+      drawItemIcon(ctx, c.type, (PROJECTILE_TYPES[c.type].radius || 18) * 2);
+      ctx.restore();
+    }
+  }
+
+  function drawWalker() {
+    if (!level.walker || !walkerState) return;
+    const wk = level.walker;
+    const x = walkerState.x;
+    drawShadow(x, GROUND_Y + 2, wk.w * 0.45, 10, 0.25);
+    const angry = walkerHitToast > 0;
+    const bodyId = angry ? 'npc/buffalo-angry' : (Math.floor(time * 4) % 2 ? 'npc/buffalo-walk2' : 'npc/buffalo-walk1');
+    const bimg = Art.enabled() && wk.icon === '🐃' ? Art.get(bodyId) : null;
+    if (bimg) {
+      // art faces right; flip when walking left. Angry: a little stomp shake
+      const bw = wk.w + 10, bh = bw * (bimg.naturalHeight / bimg.naturalWidth);
+      const shake = angry ? Math.sin(time * 50) * 2 : 0;
+      ctx.save();
+      ctx.translate(x + shake, GROUND_Y + 4 - Math.abs(Math.sin(time * 8)) * (angry ? 0 : 2));
+      if (walkerState.dir < 0) ctx.scale(-1, 1);
+      ctx.drawImage(bimg, -bw / 2, -bh, bw, bh);
+      ctx.restore();
+    } else {
+    ctx.save();
+    ctx.translate(x, wk.y + wk.h / 2 + 6 + Math.abs(Math.sin(time * 5)) * -3);
+    ctx.scale(walkerState.dir > 0 ? -1 : 1, 1); // emoji faces left by default
+    ctx.font = `${Math.round(wk.h * 0.95)}px serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(wk.icon, 0, 0);
+    ctx.restore();
+    }
+    ctx.save();
+    ctx.fillStyle = 'rgba(254,226,226,0.95)';
+    ctx.strokeStyle = '#b91c1c'; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.roundRect(x - 62, wk.y - 30, 124, 24, 999); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#b91c1c'; ctx.font = '800 13px Kanit, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(`🚫 ห้ามโดน${wk.name}`, x, wk.y - 13);
+    ctx.restore();
+  }
+
+  function drawCat() {
+    if (!level.cat) return;
+    if (drawCatArt()) return;
+    const cx = level.cat.x;
+    const cy = catState.y;
+
+    // Dynamic ground contact shadow (shrinks as cat jumps higher!)
+    const hRatio = Math.max(0.28, 1 - (level.cat.baseY - cy) / 300);
+    drawShadow(cx, GROUND_Y + 2, 34 * hRatio, 9 * hRatio, 0.24 * hRatio);
+
+    ctx.save();
+    ctx.translate(cx, cy);
+    // Cute squash & stretch
+    if (catState.jumping) {
+      ctx.scale(0.92, 1.09);
+    } else {
+      ctx.scale(1.06, 0.94);
+    }
+
+    // Fluffy wagging tail
+    ctx.strokeStyle = '#1b1d24';
+    ctx.lineWidth = 9;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-22, 10);
+    ctx.quadraticCurveTo(-50, Math.sin(time * 8) * 18, -36, -18);
+    ctx.stroke();
+    ctx.strokeStyle = '#fb923c';
+    ctx.lineWidth = 5;
+    ctx.stroke();
+
+    // Dimensional Cat Body
+    const cg = ctx.createRadialGradient(-8, 0, 4, 0, 8, 30);
+    cg.addColorStop(0, '#fed7aa');
+    cg.addColorStop(0.65, '#fb923c');
+    cg.addColorStop(1, '#ea580c');
+    ctx.fillStyle = cg;
+    ctx.strokeStyle = '#1b1d24';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.ellipse(0, 8, 29, 21, 0, 0, Math.PI * 2);
+    ctx.fill(); ctx.stroke();
+
+    // White cute belly patch
+    ctx.fillStyle = '#fff7ed';
+    ctx.beginPath();
+    ctx.ellipse(4, 15, 14, 10, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Cute paws
+    ctx.fillStyle = '#fff7ed';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.ellipse(-10, 24, 7, 5, 0, 0, Math.PI * 2);
+    ctx.ellipse(12, 24, 7, 5, 0, 0, Math.PI * 2);
+    ctx.fill(); ctx.stroke();
+
+    // Custom Cat Head!
+    ctx.save();
+    ctx.translate(6, -16);
+    CharacterStudio.drawHead(ctx, 'cat', 23, catState.jumping ? 'shock' : 'normal');
+    ctx.restore();
+
+    // Warning badge when crouching
+    if (!catState.jumping) {
+      ctx.fillStyle = '#fef08a';
+      ctx.strokeStyle = '#1b1d24';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.roundRect(-28, -68, 56, 22, 999);
+      ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#1b1d24';
+      ctx.font = '800 11px Kanit, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('เหมียว! 😺', 0, -53);
+    }
+    ctx.restore();
+  }
+
+  function drawBird() {
+    if (level.bird && drawBirdArt()) { drawPoop(); return; }
+    if (!level.bird) return;
+    // Soft distant shadow on ground
+    drawShadow(birdState.x, GROUND_Y + 2, 22, 6, 0.12);
+
+    ctx.save();
+    ctx.translate(birdState.x, birdState.y);
+    if (birdState.dir < 0) ctx.scale(-1, 1);
+
+    const wingY = Math.sin(time * 18) * 18;
+    // Tail feathers
+    ctx.fillStyle = '#475569';
+    ctx.strokeStyle = '#1b1d24';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(-20, 4);
+    ctx.lineTo(-38, -6);
+    ctx.lineTo(-34, 12);
+    ctx.closePath();
+    ctx.fill(); ctx.stroke();
+
+    // Plump shaded body
+    const bg = ctx.createRadialGradient(-4, -2, 4, 0, 4, 28);
+    bg.addColorStop(0, '#cbd5e1');
+    bg.addColorStop(0.65, '#64748b');
+    bg.addColorStop(1, '#334155');
+    ctx.fillStyle = bg;
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.ellipse(0, 4, 26, 16, 0, 0, Math.PI * 2);
+    ctx.fill(); ctx.stroke();
+
+    // Fluttering Wing
+    ctx.fillStyle = '#94a3b8';
+    ctx.beginPath();
+    ctx.moveTo(-8, 0);
+    ctx.quadraticCurveTo(-18, -30 + wingY, 12, -4);
+    ctx.fill(); ctx.stroke();
+
+    // Custom Bird Head!
+    ctx.save();
+    ctx.translate(20, -6);
+    CharacterStudio.drawHead(ctx, 'bird', 19, birdState.hit ? 'shock' : 'normal');
+    ctx.restore();
+    ctx.restore();
+
+    drawPoop();
+  }
+  function drawPoop() {
+    if (birdState.poopY !== null && !PX) {
+      ctx.save();
+      ctx.fillStyle = '#f8fafc';
+      ctx.strokeStyle = '#1b1d24';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(birdState.poopX, birdState.poopY, 7, 0, Math.PI * 2);
+      ctx.fill(); ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  function drawMom() {
+    if (!level.mom || momState.state === 'hidden') return;
+    const stepBob = momState.state === 'warning' || momState.state === 'leaving' ? Math.abs(Math.sin(time * 12)) * 5 : 0;
+    ctx.save();
+    ctx.translate(momState.x, GROUND_Y);
+
+    if (!drawMomArt(stepBob)) {
+    // Contact shadow
+    drawShadow(0, 2, 34, 9, 0.24);
+
+    // Cute shoes
+    ctx.fillStyle = '#be185d';
+    ctx.strokeStyle = '#1b1d24';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.roundRect(-20, -14, 16, 12, 6);
+    ctx.roundRect(4, -14, 16, 12, 6);
+    ctx.fill(); ctx.stroke();
+
+    // Shaded Dress body with cute apron
+    const dg = ctx.createLinearGradient(-24, -102, 26, -12);
+    dg.addColorStop(0, '#f472b6');
+    dg.addColorStop(1, '#db2777');
+    ctx.fillStyle = dg;
+    ctx.strokeStyle = '#1b1d24';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(-18, -102 - stepBob);
+    ctx.lineTo(18, -102 - stepBob);
+    ctx.lineTo(32, -14 - stepBob);
+    ctx.lineTo(-32, -14 - stepBob);
+    ctx.closePath();
+    ctx.fill(); ctx.stroke();
+
+    // Cute white apron
+    ctx.fillStyle = 'rgba(255,255,255,0.88)';
+    ctx.beginPath();
+    ctx.roundRect(-14, -76 - stepBob, 28, 52, 8);
+    ctx.fill(); ctx.stroke();
+
+    // Custom Mom Head!
+    ctx.save();
+    ctx.translate(0, -130 - stepBob);
+    CharacterStudio.drawHead(ctx, 'mom', 29, momEmotion);
+    ctx.restore();
+
+    }
+
+    // Warning or Watching bubble
+    const momName = momDisplayName();
+    if (momState.state === 'warning') {
+      ctx.fillStyle = '#facc15';
+      ctx.strokeStyle = '#1b1d24';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.roundRect(-64, -198, 128, 30, 12);
+      ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#1b1d24';
+      ctx.font = '800 13px Kanit, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(`? ${momName}กำลังเดินมา`, 0, -178);
+    } else if (momState.state === 'watching' || phase === 'scold') {
+      ctx.fillStyle = '#ef4444';
+      ctx.strokeStyle = '#1b1d24';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.roundRect(-64, -198, 128, 30, 12);
+      ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#fff';
+      ctx.font = '800 13px Kanit, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(`👀 ${momName}มองอยู่!!`, 0, -178);
+    }
+    ctx.restore();
+
+    // Flying slipper! (Pixi draws it as its own sprite)
+    if (momState.slipper && !PX) {
+      const s = momState.slipper;
+      const sx = s.x + (s.tx - s.x) * s.t;
+      const sy = s.y + (s.ty - s.y) * s.t - Math.sin(s.t * Math.PI) * 90;
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.rotate(s.t * Math.PI * 6);
+      const sl = Art.get('fx/slipper');
+      if (sl) ctx.drawImage(sl, -24, -24, 48, 48);
+      else { ctx.font = '40px serif'; ctx.textAlign = 'center'; ctx.fillText('🩴', 0, 12); }
+      ctx.restore();
+    }
+  }
+
+  function drawAimGuides() {
+    // Ghost trajectory from previous shot
+    if (ghostTrail.length > 1) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(27,29,36,0.28)';
+      ctx.lineWidth = 3;
+      ctx.setLineDash([7, 7]);
+      ctx.beginPath();
+      ghostTrail.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    if (phase !== 'aim' && phase !== 'streaming') return;
+    const hand = getHandPos();
+    const v = launchVelocity();
+    const pType = PROJECTILE_TYPES[curProjType()];
+
+    // Arrow vector (matching reference image!)
+    const rad = (angleDeg * Math.PI) / 180;
+    const arrowLen = 60 + powerPct * 1.1;
+    const ax = hand.x + Math.cos(rad) * arrowLen;
+    const ay = hand.y - Math.sin(rad) * arrowLen;
+    ctx.save();
+    ctx.strokeStyle = '#16a34a';
+    ctx.fillStyle = '#16a34a';
+    ctx.lineWidth = 5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(hand.x, hand.y);
+    ctx.lineTo(ax, ay);
+    ctx.stroke();
+    ctx.translate(ax, ay);
+    ctx.rotate(-rad);
+    ctx.beginPath();
+    ctx.moveTo(10, 0);
+    ctx.lineTo(-10, -8);
+    ctx.lineTo(-10, 8);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    // Dotted arc preview (short by default, long if aim help enabled)
+    const steps = previewSteps();
+    let simX = hand.x, simY = hand.y, simVx = v.vx, simVy = v.vy;
+    const simDt = 0.032;
+    ctx.save();
+    for (let i = 0; i < steps; i++) {
+      simVx += currentWindX * pType.windScale * simDt;
+      simVy += pType.gravity * simDt;
+      simX += simVx * simDt;
+      simY += simVy * simDt;
+      if (simY > GROUND_Y) break;
+      ctx.fillStyle = showLongAim ? `rgba(22,163,74,${0.85 - i / steps * 0.65})` : `rgba(27,29,36,${0.65 - i / steps * 0.5})`;
+      ctx.beginPath();
+      ctx.arc(simX, simY, showLongAim ? 5.5 : 4.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawProjectileAndStream() {
+    if (projectile) {
+      const pType = PROJECTILE_TYPES[projectile.type];
+      // Ground shadow under flying projectile
+      const hRatio = Math.max(0.22, 1 - Math.max(0, GROUND_Y - projectile.y) / 480);
+      drawShadow(projectile.x, GROUND_Y + 2, 22 * hRatio, 6 * hRatio, 0.22 * hRatio);
+
+      ctx.save();
+      ctx.translate(projectile.x, projectile.y);
+      ctx.rotate(projectile.rot);
+      drawItemIcon(ctx, projectile.type, pType.radius * 2.2, true);
+      ctx.restore();
+    }
+
+    if (streamParticles.length > 0) {
+      ctx.save();
+      const dropImg = Art.enabled() ? Art.get('fx/pee-drop') : null;
+      for (const sp of streamParticles) {
+        if (dropHiddenByRim(sp)) continue;
+        if (dropImg) {
+          const a = Math.atan2(sp.vy, sp.vx) - Math.PI / 2;
+          Art.drawAt(ctx, dropImg, sp.x, sp.y, 18, 18, 0.5, 0.5, false, a);
+          continue;
+        }
+        const wg = ctx.createRadialGradient(sp.x - 2, sp.y - 2, 1, sp.x, sp.y, 8);
+        wg.addColorStop(0, '#fef9c3');
+        wg.addColorStop(0.6, '#fde047');
+        wg.addColorStop(1, '#eab308');
+        ctx.fillStyle = wg;
+        ctx.strokeStyle = '#a16207';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, 7.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+    drawGoalFront();
+  }
+
+  // A drop that is already below the target's front lip is hidden (it sank into the bowl)
+  function dropHiddenByRim(sp) {
+    const t = level.target;
+    if (level.mode !== 'stream' || !Art.GOAL_FRONTS[t.type] || !Art.enabled()) return false;
+    const rimY = t.y + (Art.GOAL_RIM_DY[t.type] != null ? Art.GOAL_RIM_DY[t.type] : -10);
+    return sp.y > rimY + 4 && Math.abs(sp.x - targetX) < t.w / 2;
+  }
+  // Front lip of the goal, drawn over the stream so drops sink behind it
+  function goalFrontPlacement() {
+    const t = level.target;
+    const id = Art.GOAL_FRONTS[t.type];
+    if (!id || !Art.enabled()) return null;
+    const img = Art.get(id);
+    const sp = Art.sprite(id);
+    if (!img || !sp) return null;
+    return placeGoalSprite(t, targetX, img, sp);
+  }
+  function drawGoalFront() {
+    if (PX && PX.app) return; // Pixi draws it as its own sprite
+    const g = goalFrontPlacement();
+    if (g) ctx.drawImage(g.img, g.x, g.y, g.w, g.h);
+  }
+
+  function drawParticles() {
+    for (const p of particles) {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, p.life * 2);
+      ctx.fillStyle = p.color;
+      ctx.strokeStyle = '#1b1d24';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+      ctx.fill(); ctx.stroke();
+      ctx.restore();
+    }
+    for (const c of confetti) {
+      ctx.save();
+      ctx.translate(c.x, c.y);
+      ctx.rotate(c.rot);
+      ctx.fillStyle = c.color;
+      ctx.strokeStyle = '#1b1d24';
+      ctx.lineWidth = 1.5;
+      ctx.fillRect(-c.size / 2, -c.size / 4, c.size, c.size / 2);
+      ctx.strokeRect(-c.size / 2, -c.size / 4, c.size, c.size / 2);
+      ctx.restore();
+    }
+  }
+
+  function render() {
+    const rect = canvas.parentElement.getBoundingClientRect();
+    ctx.clearRect(0, 0, rect.width, rect.height);
+    ctx.fillStyle = '#1b1d24';
+    ctx.fillRect(0, 0, rect.width, rect.height);
+
+    ctx.save();
+    const sx = shakeMag ? (Math.random() - 0.5) * shakeMag : 0;
+    const sy = shakeMag ? (Math.random() - 0.5) * shakeMag : 0;
+    ctx.translate(viewOffsetX + sx, viewOffsetY + sy);
+    ctx.scale(viewScale, viewScale);
+    if (level.sway && phase !== 'ended') {
+      ctx.translate(WORLD_W / 2, WORLD_H / 2);
+      ctx.rotate(Math.sin(time * 2.0) * 0.022);
+      ctx.translate(-WORLD_W / 2, -WORLD_H / 2);
+    }
+
+    // Clip to world bounds
+    ctx.beginPath();
+    ctx.rect(0, 0, WORLD_W, WORLD_H);
+    ctx.clip();
+
+    drawBackground();
+    drawWindIndicator();
+    drawFan();
+    drawObstacles();
+    if (Art.get('obstacles/stall')) drawCanopies();
+    drawSleeper();
+    drawWalker();
+    drawTarget();
+    drawFloorStuff();
+    drawCoins();
+    drawAimGuides();
+    drawPlayer();
+    drawCat();
+    drawBird();
+    drawMom();
+    drawProjectileAndStream();
+    drawParticles();
+
+    ctx.restore();
+  }
+
+  // =====================================================================
+  // ======================  PixiJS RENDERER  ============================
+  // =====================================================================
+  function previewSteps() {
+    if (showLongAim) return 46;
+    return { 1: 30, 2: 20, 3: 13, 4: 22 }[level.world] || 16;
+  }
+
+  function hexNum(c) {
+    if (typeof c === 'number') return c;
+    if (!c) return 0xffffff;
+    if (c[0] === '#') {
+      let h = c.slice(1);
+      if (h.length === 3) h = h.split('').map(x => x + x).join('');
+      return parseInt(h, 16);
+    }
+    return 0xffffff;
+  }
+
+  // A sprite whose texture is a small Canvas2D canvas we re-draw with the existing art functions
+  function makeDyn(w, h, res = 2) {
+    const c = document.createElement('canvas');
+    c.width = Math.max(2, Math.ceil(w * res));
+    c.height = Math.max(2, Math.ceil(h * res));
+    const g = c.getContext('2d');
+    const tex = PIXI.Texture.from(c);
+    const sp = new PIXI.Sprite(tex);
+    sp.scale.set(1 / res);
+    return { c, g, tex, sp, w, h, res };
+  }
+  function bakeDyn(d, ox, oy, fn) {
+    const saved = ctx;
+    ctx = d.g;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, d.c.width, d.c.height);
+    ctx.setTransform(d.res, 0, 0, d.res, -ox * d.res, -oy * d.res);
+    try { fn(); } catch (e) { console.warn('bake error', e); }
+    ctx = saved;
+    d.tex.source.update();
+    d.sp.position.set(ox, oy);
+  }
+  function destroyDyn(d) {
+    if (!d || d.sp.destroyed) return;
+    d.sp.destroy({ texture: true, textureSource: true });
+  }
+
+  // Texture straight from an art image (cached); null until the image has loaded
+  function artTex(id) {
+    if (!PX.artTex) PX.artTex = {};
+    if (PX.artTex[id]) return PX.artTex[id];
+    const im = Art.get(id);
+    if (!im) return null;
+    const t = PIXI.Texture.from(im);
+    PX.artTex[id] = t;
+    return t;
+  }
+
+  function initPixiScene() {
+    const app = PX.app;
+    const stage = app.stage;
+    PX.cam = new PIXI.Container();
+    PX.world = new PIXI.Container();
+    stage.addChild(PX.cam);
+    PX.cam.addChild(PX.world);
+    const L = (name) => { const c = new PIXI.Container(); PX.world.addChild(c); PX[name] = c; return c; };
+    L('bgLayer');
+    L('skyLayer');
+    PX.glowG = new PIXI.Graphics(); PX.glowG.blendMode = 'add'; PX.world.addChild(PX.glowG);
+    PX.leavesG = new PIXI.Graphics(); PX.world.addChild(PX.leavesG);
+    PX.leafLayer = new PIXI.Container(); PX.world.addChild(PX.leafLayer);
+    L('fanLayer');
+    L('propsLayer');
+    L('sleeperLayer');
+    L('targetLayer');
+    PX.floorG = new PIXI.Graphics(); PX.world.addChild(PX.floorG);
+    L('pileLayer');
+    L('coinLayer');
+    PX.aimG = new PIXI.Graphics(); PX.world.addChild(PX.aimG);
+    L('actorLayer');
+    PX.streamG = new PIXI.Graphics(); PX.world.addChild(PX.streamG);
+    L('dropLayer');
+    PX.goalFront = new PIXI.Sprite(PIXI.Texture.EMPTY); PX.goalFront.visible = false; PX.world.addChild(PX.goalFront);
+    PX.trailG = new PIXI.Graphics(); PX.world.addChild(PX.trailG);
+    PX.shadowG = new PIXI.Graphics(); PX.world.addChild(PX.shadowG);
+    L('projLayer');
+    L('fxLayer');
+    L('popLayer');
+    L('uiLayer');
+
+    // World mask (hide anything outside the 1200x650 stage)
+    PX.maskG = new PIXI.Graphics().rect(0, 0, WORLD_W, WORLD_H).fill(0xffffff);
+    PX.cam.addChild(PX.maskG);
+    PX.world.mask = PX.maskG;
+
+    // Screen flash overlay
+    PX.flashG = new PIXI.Graphics();
+    stage.addChild(PX.flashG);
+    PX.flash = { a: 0, color: 0xffffff };
+
+    // Shared textures
+    PX.circleTex = makeCircleTexture(true);
+    PX.softTex = makeCircleTexture(false);
+    PX.rectTex = makeRectTexture();
+    PX.coinTex = makeCoinTexture();
+    PX.projTex = {};
+    PX.particles = [];
+    PX.pops = [];
+    PX.trail = [];
+    PX.filtersActive = [];
+    PX.camZoom = 1; PX.camFx = WORLD_W / 2; PX.camFy = WORLD_H / 2;
+    PX.targetPunch = 0;
+
+    // Persistent dynamic sprites (created lazily per level)
+    PX.dyn = {};
+
+    // Held item (in hand / pulled back) + slipper + poop
+    PX.bandG = new PIXI.Graphics();
+    PX.world.addChild(PX.bandG);
+    PX.elastic = new PIXI.Sprite(PIXI.Texture.EMPTY);
+    PX.elastic.anchor.set(0, 0.5);
+    PX.elastic.visible = false;
+    PX.world.addChild(PX.elastic);
+    PX.heldItem = new PIXI.Container();
+    PX.world.addChild(PX.heldItem);
+    PX.slipper = new PIXI.Sprite(PIXI.Texture.EMPTY);
+    PX.slipperEmoji = new PIXI.Text({ text: '🩴', style: { fontSize: 40 } });
+    PX.slipper.anchor.set(0.5);
+    PX.fxLayer.addChild(PX.slipper);
+    PX.poopG = new PIXI.Graphics();
+    PX.fxLayer.addChild(PX.poopG);
+
+    // Tutorial hand
+    PX.tutorial = new PIXI.Container();
+    const tHand = new PIXI.Sprite(PIXI.Texture.EMPTY);
+    tHand.width = tHand.height = 1;
+    tHand.anchor.set(0.5);
+    const tLabel = new PIXI.Text({
+      text: 'ลากถอยหลังแล้วปล่อย!',
+      style: { fontFamily: 'Kanit, sans-serif', fontSize: 20, fontWeight: '800', fill: 0xffffff, stroke: { color: 0x1b1d24, width: 5 } },
+    });
+    tLabel.anchor.set(0.5);
+    tLabel.position.set(0, 52);
+    const tHandEmoji = new PIXI.Text({ text: '👆', style: { fontSize: 46 } });
+    tHandEmoji.anchor.set(0.5);
+    PX.tutorial.addChild(tHand, tHandEmoji, tLabel);
+    PX.tutorial.handEmoji = tHandEmoji;
+    PX.tutorial.hand = tHand;
+    PX.uiLayer.addChild(PX.tutorial);
+
+    PX.onFx = onPixiFx;
+    stage.filterArea = app.screen;
+  }
+
+  function makeCircleTexture(outlined) {
+    const c = document.createElement('canvas');
+    c.width = c.height = 64;
+    const g = c.getContext('2d');
+    if (outlined) {
+      g.fillStyle = '#fff';
+      g.strokeStyle = '#1b1d24';
+      g.lineWidth = 5;
+      g.beginPath(); g.arc(32, 32, 26, 0, Math.PI * 2); g.fill(); g.stroke();
+    } else {
+      const rg = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+      rg.addColorStop(0, 'rgba(255,255,255,1)');
+      rg.addColorStop(0.35, 'rgba(255,255,255,0.7)');
+      rg.addColorStop(1, 'rgba(255,255,255,0)');
+      g.fillStyle = rg;
+      g.fillRect(0, 0, 64, 64);
+    }
+    return PIXI.Texture.from(c);
+  }
+  function makeRectTexture() {
+    const c = document.createElement('canvas');
+    c.width = 32; c.height = 16;
+    const g = c.getContext('2d');
+    g.fillStyle = '#fff'; g.strokeStyle = '#1b1d24'; g.lineWidth = 3;
+    g.fillRect(1.5, 1.5, 29, 13); g.strokeRect(1.5, 1.5, 29, 13);
+    return PIXI.Texture.from(c);
+  }
+  function makeCoinTexture() {
+    const tok = Art.get('fx/token');
+    if (tok) {
+      const c2 = document.createElement('canvas');
+      c2.width = c2.height = 80;
+      c2.getContext('2d').drawImage(tok, 4, 4, 72, 72);
+      return PIXI.Texture.from(c2);
+    }
+    const c = document.createElement('canvas');
+    c.width = c.height = 80;
+    const g = c.getContext('2d');
+    g.translate(40, 40);
+    g.scale(2, 2);
+    const cg = g.createRadialGradient(-5, -5, 2, 0, 0, 16);
+    cg.addColorStop(0, '#fef9c3'); cg.addColorStop(0.65, '#facc15'); cg.addColorStop(1, '#d97706');
+    g.fillStyle = cg; g.strokeStyle = '#1b1d24'; g.lineWidth = 3;
+    g.beginPath(); g.arc(0, 0, 15, 0, Math.PI * 2); g.fill(); g.stroke();
+    g.fillStyle = '#92400e'; g.font = '800 16px Kanit, sans-serif'; g.textAlign = 'center';
+    g.fillText('฿', 0, 6);
+    return PIXI.Texture.from(c);
+  }
+  function getProjTexture(type) {
+    if (PX.projTex[type]) return PX.projTex[type];
+    const pType = PROJECTILE_TYPES[type];
+    const c = document.createElement('canvas');
+    const R = (pType.radius + 8) * 2;
+    c.width = c.height = Math.ceil(R * 2);
+    const g = c.getContext('2d');
+    g.translate(c.width / 2, c.height / 2);
+    g.scale(2, 2);
+    const usedArt = drawItemIcon(g, type, pType.radius * 2.2, true);
+    const tex = PIXI.Texture.from(c);
+    // emoji fallback textures are re-made once the art arrives
+    if (usedArt || !Art.ITEMS[type] || !Art.enabled()) PX.projTex[type] = tex;
+    return tex;
+  }
+
+  // Rebuild level-specific layers: static background + obstacles baked once, animated pieces as sprites
+  function pixiOnLevelLoad() {
+    for (const k of Object.keys(PX.dyn)) {
+      const d = PX.dyn[k];
+      if (d && d.sp.parent) d.sp.parent.removeChild(d.sp);
+      destroyDyn(d);
+    }
+    PX.dyn = {};
+    for (const k of ['bgLayer', 'skyLayer', 'propsLayer', 'coinLayer', 'projLayer', 'pileLayer']) {
+      PX[k].removeChildren().forEach(ch => ch.destroy({ children: true }));
+    }
+    PX.particles.forEach(p => p.sp.destroy());
+    PX.particles = [];
+    PX.pops.forEach(p => p.t.destroy());
+    PX.pops = [];
+    PX.trail = [];
+    clearFilters();
+    PX.camZoom = 1;
+    PX.flash.a = 0;
+    PX.targetPunch = 0;
+
+    // 1) Static background
+    skyItems = { suns: [], clouds: [], glows: [] };
+    const bg = makeDyn(WORLD_W, WORLD_H, Math.min(2, Math.max(1, viewScale * (window.devicePixelRatio || 1))));
+    bakingStatic = true;
+    bakeDyn(bg, 0, 0, () => drawBackground());
+    bakingStatic = false;
+    PX.bgLayer.addChild(bg.sp);
+    PX.dyn.bg = bg;
+
+    // 2) Obstacles (static)
+    if (level.obstacles.length) {
+      const pr = makeDyn(WORLD_W, WORLD_H, Math.min(2, Math.max(1, viewScale * (window.devicePixelRatio || 1))));
+      bakeDyn(pr, 0, 0, () => drawObstacles());
+      PX.propsLayer.addChild(pr.sp);
+      PX.dyn.props = pr;
+    }
+
+    // 3) Sky: clouds as sprites, suns re-drawn per frame (rotating rays)
+    PX.clouds = [];
+    for (const cl of skyItems.clouds) {
+      const d = makeDyn(140 * cl.sc, 90 * cl.sc, 2);
+      bakeDyn(d, -40 * cl.sc, -40 * cl.sc, () => drawCuteCloud(0, 0, cl.sc));
+      d.baseX = cl.cx; d.cy = cl.cy; d.sc = cl.sc;
+      PX.skyLayer.addChild(d.sp);
+      PX.clouds.push(d);
+      PX.dyn['cloud' + PX.clouds.length] = d;
+    }
+    PX.suns = skyItems.suns.map((su, i) => {
+      const d = makeDyn(su.r * 2 + 70, su.r * 2 + 70, 2);
+      d.spec = su;
+      PX.skyLayer.addChild(d.sp);
+      PX.dyn['sun' + i] = d;
+      return d;
+    });
+    PX.glows = skyItems.glows;
+
+    // 4) Coins
+    PX.coinSprites = coins.map(c => {
+      const cont = new PIXI.Container();
+      const halo = new PIXI.Sprite(PX.softTex);
+      halo.anchor.set(0.5); halo.scale.set(0.9); halo.tint = 0xfacc15; halo.alpha = 0.55; halo.blendMode = 'add';
+      const sp = new PIXI.Sprite(PX.coinTex);
+      sp.anchor.set(0.5); sp.scale.set(0.5);
+      cont.addChild(halo, sp);
+      cont.coinSp = sp;
+      PX.coinLayer.addChild(cont);
+      return cont;
+    });
+
+    // 5) Projectile sprite (velocity container -> spin sprite)
+    PX.projVel = new PIXI.Container();
+    PX.projSpin = new PIXI.Sprite(getProjTexture(curProjType()));
+    PX.projType = curProjType();
+    PX.projSpin.anchor.set(0.5);
+    PX.projSpin.scale.set(0.5);
+    PX.projVel.addChild(PX.projSpin);
+    PX.projLayer.addChild(PX.projVel);
+
+    // Held item for the slingshot
+    PX.heldItem.removeChildren().forEach(ch => ch.destroy());
+    if (level.mode !== 'stream') {
+      const hs = new PIXI.Sprite(getProjTexture(curProjType()));
+      PX.heldType = curProjType();
+      hs.anchor.set(0.5); hs.scale.set(0.45);
+      PX.heldItem.addChild(hs);
+    }
+
+    // 6) Dynamic actors
+    const mk = (key, w, h, layer, res = 2) => { const d = makeDyn(w, h, res); PX[layer].addChild(d.sp); PX.dyn[key] = d; return d; };
+    const t = level.target;
+    PX.targetH = (GROUND_Y + 44) - (t.y - 140);
+    mk('target', 240, PX.targetH, 'targetLayer');
+    if (level.sleeper) mk('sleeper', level.sleeper.w + 160, 340, 'sleeperLayer');
+    if (level.fan) mk('fan', level.fan.range * 2 + 40, (GROUND_Y + 30) - (level.fan.y - 68 - level.fan.range - 20), 'fanLayer', level.fan.style === 'smoke' ? 0.8 : 1.25);
+    if (level.cat) mk('cat', 200, level.cat.jumpHeight + 210, 'actorLayer');
+    mk('player', 210, 260, 'actorLayer');
+    if (level.walker) mk('walker', 200, (GROUND_Y + 24) - (level.walker.y - 40), 'actorLayer');
+    PX.pileCount = 0;
+    if (level.bird) mk('bird', 170, 150, 'actorLayer');
+    if (level.mom) mk('mom', 240, 270, 'actorLayer');
+    PX.canopies = level.obstacles.filter(o => o.style === 'awning').map((o, i) => ({ o, d: mk('canopy' + i, o.w + 40, 90, 'propsLayer') }));
+    PX.windPill = mk('windPill', 230, 52, 'uiLayer');
+    PX.windPillKey = '';
+  }
+
+  // ---------- Effects ----------
+  function addFilter(f, life, onTick) {
+    PX.filtersActive.push({ f, life, max: life, onTick });
+    PX.app.stage.filters = PX.filtersActive.map(x => x.f);
+  }
+  function clearFilters() {
+    PX.filtersActive.forEach(x => x.f.destroy && x.f.destroy());
+    PX.filtersActive = [];
+    PX.app.stage.filters = null;
+    PX.world.filters = null;
+  }
+  function worldToScreen(x, y) {
+    const p = PX.world.toGlobal({ x, y });
+    return { x: p.x, y: p.y };
+  }
+  function shockwave(x, y, amp = 24, radius = 320) {
+    if (!PIXI.filters || !PIXI.filters.ShockwaveFilter) return;
+    if (PX.filtersActive.length > 2) return;
+    const c = worldToScreen(x, y);
+    const f = new PIXI.filters.ShockwaveFilter({
+      center: { x: c.x, y: c.y }, amplitude: amp, wavelength: 150, brightness: 1.08, speed: 700, radius: radius * viewScale,
+    });
+    f.time = 0;
+    addFilter(f, 0.75, (fx, dt) => { fx.time += dt; });
+  }
+  function spawnSparkles(x, y, color, count = 12, speed = 260) {
+    for (let i = 0; i < count; i++) {
+      const st = artTex('tint/spark');
+      const sp = new PIXI.Sprite(st || PX.softTex);
+      sp.anchor.set(0.5);
+      sp.tint = hexNum(color);
+      if (!st) sp.blendMode = 'add';
+      else sp.rotation = Math.random() * 3;
+      PX.fxLayer.addChild(sp);
+      const a = Math.random() * Math.PI * 2, s = speed * (0.4 + Math.random() * 0.8);
+      PX.particles.push({ sp, x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 60, life: 0.5 + Math.random() * 0.4, max: 0.9, size: (0.35 + Math.random() * 0.4) * (st ? 0.2 : 1), grav: 220, add: true, vr: st ? (Math.random() - 0.5) * 8 : 0 });
+    }
+  }
+  function popText(x, y, text, color = 0xffffff, size = 26, burst = false) {
+    const label = new PIXI.Text({
+      text,
+      style: { fontFamily: 'Kanit, sans-serif', fontSize: size, fontWeight: '800', fill: color, stroke: { color: 0x1b1d24, width: 5 } },
+    });
+    label.anchor.set(0.5);
+    const t = new PIXI.Container();
+    const bt = burst ? artTex('fx/burst') : null;
+    if (bt) {
+      const b = new PIXI.Sprite(bt);
+      b.anchor.set(0.5);
+      b.width = label.width * 1.7 + 30;
+      b.height = label.height * 2.3 + 10;
+      t.addChild(b);
+      label.style.fill = 0xef4444;
+      label.style.stroke = { color: 0xffffff, width: 4 };
+    }
+    t.addChild(label);
+    t.position.set(x, y);
+    PX.popLayer.addChild(t);
+    PX.pops.push({ t, life: 1.1, vy: -60 });
+  }
+  // A short-lived art sprite (egg splat, feathers...) that fades out
+  function spawnArtDecal(id, x, y, w, life, vy = 0) {
+    const tx = artTex(id);
+    if (!tx) return;
+    const sp = new PIXI.Sprite(tx);
+    sp.anchor.set(0.5, 1);
+    PX.fxLayer.addChild(sp);
+    const k = w / tx.width;
+    PX.particles.push({ sp, x, y, vx: 0, vy, life, max: life, size: k, grav: 0, fixedScale: true });
+  }
+
+  function onPixiFx(kind, x, y) {
+    switch (kind) {
+      case 'win':
+        shockwave(x, y - 10, 30, 420);
+        spawnSparkles(x, y - 20, '#fde047', 26, 360);
+        PX.targetPunch = 1;
+        PX.camZoom = Math.max(PX.camZoom, 1.12); PX.camFx = x; PX.camFy = y;
+        PX.flash = { a: 0.35, color: 0xffffff };
+        popText(x, y - 95, 'ลง!!', 0xfde047, 40, true);
+        break;
+      case 'fail':
+        PX.flash = { a: 0.25, color: 0x1b1d24 };
+        break;
+      case 'peeSplash': {
+        if ((PX.splashCd || 0) > performance.now()) break;
+        PX.splashCd = performance.now() + 90;
+        spawnArtDecal('fx/pee-splash', x, y, 34, 0.35, 0);
+        break;
+      }
+      case 'feathers': {
+        spawnArtDecal('pets/feathers', x, y + 20, 70, 1.0, -40);
+        break;
+      }
+      case 'basket':
+        spawnSparkles(x, y - 10, '#86efac', 12, 220);
+        popText(x, y - 70, 'ลง!', 0x86efac, 30);
+        PX.targetPunch = 1;
+        break;
+      case 'rim':
+        spawnSparkles(x, y, '#ffffff', 8, 180);
+        popText(x, y - 40, 'ติดขอบ!', 0xffffff, 22);
+        PX.targetPunch = 0.6;
+        break;
+      case 'boing':
+        spawnSparkles(x, y, '#f472b6', 10, 220);
+        popText(x, y - 34, 'ดึ๋ง!', 0xf472b6, 26, true);
+        break;
+      case 'egg':
+        shockwave(x, y, 14, 200);
+        spawnSparkles(x, y, '#fde047', 14, 200);
+        popText(x, y - 40, 'แตก!', 0xfde047, 28, true);
+        spawnArtDecal('items/splat', x, Math.min(GROUND_Y + 4, y + 10), 58, 1.8);
+        break;
+      case 'slap':
+        shockwave(x, y, 36, 380);
+        PX.flash = { a: 0.5, color: 0xef4444 };
+        popText(x + 30, y - 40, 'เพี้ยะ!!', 0xef4444, 40, true);
+        break;
+      case 'angry':
+        shockwave(x, y, 26, 320);
+        PX.flash = { a: 0.4, color: 0xef4444 };
+        break;
+      case 'coin':
+        spawnSparkles(x, y, '#facc15', 14, 240);
+        popText(x, y - 26, '+1 ฿', 0xfacc15, 24);
+        break;
+      case 'closecall':
+        PX.camZoom = 1.0001; PX.camFx = x; PX.camFy = y;
+        if (PIXI.filters && PIXI.filters.ZoomBlurFilter && PX.filtersActive.length < 2) {
+          const c = worldToScreen(x, y);
+          const f = new PIXI.filters.ZoomBlurFilter({ strength: 0.025, center: [c.x, c.y], innerRadius: 220 * viewScale });
+          addFilter(f, 0.5, (fx, dt, k) => { fx.strength = 0.025 * k; });
+        }
+        break;
+    }
+  }
+
+  // ---------- Per-frame render ----------
+  function renderPixi(rawDt) {
+    const dt = Math.min(rawDt, 0.05);
+    const shake = shakeMag ? { x: (Math.random() - 0.5) * shakeMag, y: (Math.random() - 0.5) * shakeMag } : { x: 0, y: 0 };
+    PX.cam.pivot.set(WORLD_W / 2, WORLD_H / 2);
+    PX.cam.position.set(viewOffsetX + (WORLD_W / 2 + shake.x) * viewScale, viewOffsetY + (WORLD_H / 2 + shake.y) * viewScale);
+    PX.cam.scale.set(viewScale);
+    PX.cam.rotation = level.sway && phase !== 'ended' ? Math.sin(time * 2.0) * 0.022 : 0;
+
+    // Camera zoom: towards the target during close calls / wins, then ease back
+    const wantZoom = closeCallT > 0 ? 1.22 : (phase === 'ended' && playerEmotion === 'win' ? 1.06 : 1);
+    if (closeCallT > 0) { PX.camFx += (targetX - PX.camFx) * 0.2; PX.camFy += (level.target.y - PX.camFy) * 0.2; }
+    PX.camZoom += (wantZoom - PX.camZoom) * Math.min(1, dt * 6);
+    const z = PX.camZoom;
+    // keep focus point fixed on screen, but never show outside the world
+    let wx = PX.camFx * (1 - z), wy = PX.camFy * (1 - z);
+    wx = Math.min(0, Math.max(WORLD_W * (1 - z), wx));
+    wy = Math.min(0, Math.max(WORLD_H * (1 - z), wy));
+    PX.world.scale.set(z);
+    PX.world.position.set(wx, wy);
+
+    // Sky
+    for (const d of PX.clouds) {
+      d.sp.x = ((d.baseX + time * 14) % (WORLD_W + 220)) - 110 - 40 * d.sc;
+      d.sp.y = d.cy - 40 * d.sc;
+    }
+    for (const d of PX.suns) {
+      const su = d.spec;
+      bakeDyn(d, su.x - su.r - 35, su.y - su.r - 35, () => drawSmilingSun(su.x, su.y, su.r));
+    }
+    const gg = PX.glowG;
+    gg.clear();
+    for (const gl of PX.glows) {
+      const tw = 0.55 + 0.45 * Math.sin(time * 3 + gl.phase);
+      gg.circle(gl.x, gl.y, 20 + tw * 6).fill({ color: hexNum(gl.color), alpha: 0.18 + tw * 0.22 });
+    }
+
+    // Leaves (native)
+    const lg = PX.leavesG;
+    lg.clear();
+    const indoor = ['bedroom', 'living', 'kitchen', 'office', 'bathroom', 'restroom', 'bus'].includes(level.scene);
+    const leafTex = artTex(indoor ? 'fx/scrap' : 'fx/leaf');
+    const showLeaves = Math.abs(currentWindX) >= 12 && !level.sway;
+    if (leafTex) {
+      while (PX.leafLayer.children.length < windLeaves.length) {
+        const sp = new PIXI.Sprite(leafTex); sp.anchor.set(0.5); PX.leafLayer.addChild(sp);
+      }
+      PX.leafLayer.visible = showLeaves;
+      windLeaves.forEach((l, i) => {
+        const sp = PX.leafLayer.children[i];
+        sp.texture = leafTex;
+        sp.position.set(l.x, l.y);
+        sp.rotation = l.rot;
+        const k = (l.size * 2.6) / leafTex.width;
+        sp.scale.set(k, k * (0.6 + 0.4 * Math.abs(Math.sin(l.rot * 2))));
+      });
+    }
+    if (!leafTex && showLeaves) {
+      for (const l of windLeaves) {
+        const ca = Math.cos(l.rot), sa = Math.sin(l.rot);
+        const pts = [];
+        for (let k = 0; k < 10; k++) {
+          const a = (k / 10) * Math.PI * 2;
+          const ex = Math.cos(a) * l.size, ey = Math.sin(a) * l.size * 0.45;
+          pts.push(l.x + ex * ca - ey * sa, l.y + ex * sa + ey * ca);
+        }
+        lg.poly(pts).fill(0x4ade80).stroke({ width: 1.5, color: 0x1b1d24 });
+      }
+    }
+    // Wind pill (re-bake only when it changes)
+    const pillKey = Math.abs(currentWindX) > 15 ? `${currentWindX >= 0 ? 1 : -1}:${Math.min(3, Math.ceil(Math.abs(currentWindX) / 90))}` : '';
+    if (pillKey !== PX.windPillKey) {
+      PX.windPillKey = pillKey;
+      bakeDyn(PX.windPill, WORLD_W / 2 - 115, 8, () => drawWindIndicator(false, true));
+    }
+
+    // Fan / smoke
+    if (PX.dyn.fan) {
+      const f = level.fan;
+      bakeDyn(PX.dyn.fan, f.x - f.range - 20, f.y - 68 - f.range - 20, () => drawFan());
+    }
+    // Bouncy canopies (sag after a bounce)
+    for (const c of PX.canopies || []) {
+      if (!Art.get('obstacles/stall')) { c.d.sp.visible = false; continue; }
+      c.d.sp.visible = true;
+      bakeDyn(c.d, c.o.x - 20, c.o.y - 20, () => drawCanopies());
+    }
+    // Sleeper
+    if (PX.dyn.sleeper) {
+      const sl = level.sleeper;
+      bakeDyn(PX.dyn.sleeper, sl.x - 80, GROUND_Y - 290, () => drawSleeper());
+    }
+    // Target (+ punch squash on win/rim)
+    {
+      const t = level.target;
+      const d = PX.dyn.target;
+      bakeDyn(d, targetX - 120, t.y - 140, () => drawTarget());
+      PX.targetPunch = Math.max(0, PX.targetPunch - dt * 2.5);
+      const p = PX.targetPunch;
+      const sq = 1 + Math.sin(p * Math.PI * 3) * 0.12 * p;
+      // squash around the base of the target
+      const baseY = t.y + 38;
+      d.sp.scale.set((1 / d.res) * (2 - sq), (1 / d.res) * sq);
+      d.sp.position.set(targetX - 120 * (2 - sq), baseY - (baseY - (t.y - 140)) * sq);
+      if (phase === 'ended' && playerEmotion === 'win') {
+        if (!d.glow && PIXI.filters && PIXI.filters.GlowFilter) {
+          d.glow = new PIXI.filters.GlowFilter({ distance: 14, outerStrength: 2.2, color: 0xfde047, quality: 0.2 });
+          d.sp.filters = [d.glow];
+        }
+      } else if (d.glow) { d.sp.filters = null; d.glow = null; }
+    }
+    // Coins
+    coins.forEach((c, i) => {
+      const cont = PX.coinSprites[i];
+      if (!cont) return;
+      cont.visible = !c.taken;
+      if (c.taken) return;
+      cont.position.set(c.x, c.y + Math.sin(time * 4 + c.x * 0.05) * 6);
+      cont.coinSp.scale.x = 0.5 * Math.max(0.28, Math.abs(Math.cos(time * 3.5 + c.x * 0.04)));
+    });
+
+    // Actors
+    if (PX.dyn.cat) {
+      const c = level.cat;
+      bakeDyn(PX.dyn.cat, c.x - 100, c.baseY - c.jumpHeight - 130, () => drawCat());
+    }
+    {
+      const d = PX.dyn.player;
+      const by = playerBaseY();
+      const rx = heroRunOffset();
+      bakeDyn(d, level.playerX + rx - 95, by - 215, () => drawPlayer());
+      // release squash & stretch
+      const k = releaseKick;
+      const sx = 1 + k * 0.12, sy = 1 - k * 0.1;
+      d.sp.scale.set(sx / d.res, sy / d.res);
+      d.sp.position.set(level.playerX + rx - 95 * sx, (by + 45) - 260 * sy);
+    }
+    if (PX.dyn.walker && walkerState) {
+      bakeDyn(PX.dyn.walker, walkerState.x - 100, level.walker.y - 40, () => drawWalker());
+    }
+    // Puddles + clothes left on the floor
+    {
+      const fg = PX.floorG;
+      fg.clear();
+      for (const p of puddles) {
+        fg.ellipse(p.x, p.y, p.r, Math.max(3, p.r * 0.28)).fill({ color: 0xfacc15, alpha: 0.55 }).stroke({ width: 2, color: 0xca8a04, alpha: 0.6 });
+      }
+      while (PX.pileCount < floorPile.length) {
+        const c = floorPile[PX.pileCount++];
+        const sp = new PIXI.Sprite(getProjTexture(c.type));
+        sp.anchor.set(0.5); sp.scale.set(0.42); sp.rotation = c.rot;
+        sp.position.set(c.x, GROUND_Y - 12);
+        PX.pileLayer.addChild(sp);
+      }
+    }
+    if (PX.dyn.bird) bakeDyn(PX.dyn.bird, birdState.x - 85, birdState.y - 75, () => drawBird());
+    if (PX.dyn.mom) {
+      PX.dyn.mom.sp.visible = momState.state !== 'hidden';
+      if (PX.dyn.mom.sp.visible) bakeDyn(PX.dyn.mom, momState.x - 120, GROUND_Y - 225, () => drawMom());
+    }
+    // Slipper & poop
+    const slT = artTex('fx/slipper');
+    if (slT && PX.slipper.texture !== slT) { PX.slipper.texture = slT; PX.slipper.anchor.set(0.5); PX.slipper.width = 50; PX.slipper.height = 50 * slT.height / slT.width; }
+    if (!slT && !PX.slipperEmoji.parent) { PX.fxLayer.addChild(PX.slipperEmoji); PX.slipperEmoji.anchor.set(0.5); }
+    if (slT && PX.slipperEmoji.parent) PX.slipperEmoji.parent.removeChild(PX.slipperEmoji);
+    if (!slT) { PX.slipperEmoji.visible = !!momState.slipper; }
+    PX.slipper.visible = !!momState.slipper;
+    if (momState.slipper) {
+      const s = momState.slipper;
+      const sx = s.x + (s.tx - s.x) * s.t;
+      const sy = s.y + (s.ty - s.y) * s.t - Math.sin(s.t * Math.PI) * 120;
+      PX.slipper.position.set(sx, sy);
+      PX.slipper.rotation = s.t * 14;
+      if (slT) { PX.slipper.width = 50 * (1 + s.t * 0.6); PX.slipper.height = PX.slipper.width * slT.height / slT.width; }
+      PX.slipperEmoji.position.set(sx, sy);
+      PX.slipperEmoji.rotation = s.t * 14;
+    }
+    PX.poopG.clear();
+    if (birdState.poopY !== null) PX.poopG.circle(birdState.poopX, birdState.poopY, 7).fill(0xf8fafc).stroke({ width: 2, color: 0x1b1d24 });
+
+    drawAimPixi();
+    drawProjectilePixi(dt);
+
+    // Particles from the game logic (bursts + confetti) mirrored into pooled sprites
+    syncLogicParticles();
+    for (let i = PX.particles.length - 1; i >= 0; i--) {
+      const p = PX.particles[i];
+      p.life -= dt;
+      if (p.life <= 0) { p.sp.destroy(); PX.particles.splice(i, 1); continue; }
+      p.vy += p.grav * dt;
+      p.x += p.vx * dt; p.y += p.vy * dt;
+      p.sp.position.set(p.x, p.y);
+      if (p.vr) p.sp.rotation += p.vr * dt;
+      if (p.frames) {
+        const fi = Math.min(p.frames.length - 1, Math.floor((1 - p.life / p.max) * p.frames.length));
+        if (p.frames[fi]) p.sp.texture = p.frames[fi];
+        p.sp.scale.set(p.size);
+        p.sp.alpha = Math.min(1, p.life / p.max * 3);
+        continue;
+      }
+      p.sp.alpha = Math.min(1, p.life / p.max * 1.6);
+      if (p.fixedScale) { p.sp.scale.set(p.size); continue; }
+      p.sp.scale.set(p.size * (0.6 + 0.4 * p.life / p.max));
+    }
+    for (let i = PX.pops.length - 1; i >= 0; i--) {
+      const p = PX.pops[i];
+      p.life -= dt;
+      if (p.life <= 0) { p.t.destroy(); PX.pops.splice(i, 1); continue; }
+      p.t.y += p.vy * dt;
+      p.vy *= 0.94;
+      p.t.alpha = Math.min(1, p.life * 2.5);
+      const pop = Math.min(1, (1.1 - p.life) * 8);
+      p.t.scale.set(0.6 + 0.4 * pop + Math.sin(pop * Math.PI) * 0.25);
+    }
+
+    // Tutorial hand on the very first level until the player drags once
+    PX.tutorial.visible = !tutorialSeen && playingStarted && currentLevelIdx === 0 && phase === 'aim' && throwsUsed === 0;
+    if (PX.tutorial.visible) {
+      const hand = getHandPos();
+      const u = (time * 0.7) % 1;
+      const e = u < 0.6 ? u / 0.6 : 1;
+      PX.tutorial.position.set(hand.x + 30, hand.y + 30);
+      const ht = artTex('fx/hand');
+      if (ht && PX.tutorial.hand.texture !== ht) {
+        PX.tutorial.hand.texture = ht; PX.tutorial.hand.anchor.set(0.2, 0.5);
+        PX.tutorial.hand.width = 64; PX.tutorial.hand.height = 64 * ht.height / ht.width;
+        PX.tutorial.hand.scale.x *= -1; // point back towards the player
+      }
+      PX.tutorial.hand.position.set(-e * 90, e * 50);
+      PX.tutorial.handEmoji.visible = !ht;
+      PX.tutorial.handEmoji.position.set(-e * 90, e * 50);
+      PX.tutorial.hand.alpha = u < 0.85 ? 1 : (1 - u) / 0.15;
+    }
+
+    // Filters life
+    for (let i = PX.filtersActive.length - 1; i >= 0; i--) {
+      const fa = PX.filtersActive[i];
+      fa.life -= rawDt;
+      if (fa.onTick) fa.onTick(fa.f, rawDt, Math.max(0, fa.life / fa.max));
+      if (fa.life <= 0) {
+        PX.filtersActive.splice(i, 1);
+        PX.app.stage.filters = PX.filtersActive.length ? PX.filtersActive.map(x => x.f) : null;
+        fa.f.destroy && fa.f.destroy();
+      }
+    }
+    // Fail: desaturate world a bit
+    if (phase === 'ended' && playerEmotion !== 'win') {
+      if (!PX.world.filters) {
+        const cm = new PIXI.ColorMatrixFilter();
+        cm.saturate(-0.45, false);
+        PX.world.filters = [cm];
+      }
+    } else if (PX.world.filters) {
+      PX.world.filters = null;
+    }
+
+    // Flash
+    PX.flashG.clear();
+    if (PX.flash.a > 0.01) {
+      const r = canvas.parentElement.getBoundingClientRect();
+      PX.flashG.rect(0, 0, r.width, r.height).fill({ color: PX.flash.color, alpha: PX.flash.a });
+      PX.flash.a *= Math.pow(0.02, rawDt);
+    }
+
+    PX.app.renderer.render(PX.app.stage);
+  }
+
+  // Mirror game-logic particles (spawnBurst / spawnConfetti) as sprites once, then let them fly natively
+  function syncLogicParticles() {
+    const spark = artTex('tint/spark');
+    const dusts = [1, 2, 3, 4, 5].map(k => artTex('fx/dust' + k));
+    const dustDone = new Set();
+    while (particles.length) {
+      const p = particles.pop();
+      const col = (p.color || '').toLowerCase();
+      // floor impacts → one animated dust puff per burst
+      if ((col === '#cbd5e1' || col === '#f8fafc') && dusts[0]) {
+        const key = Math.round(p.x / 30) + ':' + Math.round(p.y / 30);
+        if (dustDone.has(key)) continue;
+        dustDone.add(key);
+        const sp = new PIXI.Sprite(dusts[0]);
+        sp.anchor.set(0.5, 0.8);
+        PX.fxLayer.addChild(sp);
+        PX.particles.push({ sp, x: p.x, y: Math.min(GROUND_Y + 4, p.y + 6), vx: 0, vy: 0, life: 0.5, max: 0.5, size: 0.42, grav: 0, frames: dusts, fixedAlpha: true });
+        continue;
+      }
+      const sp = new PIXI.Sprite(spark || PX.circleTex);
+      sp.anchor.set(0.5);
+      sp.tint = hexNum(p.color);
+      if (spark) sp.rotation = Math.random() * 3;
+      PX.fxLayer.addChild(sp);
+      PX.particles.push({ sp, x: p.x, y: p.y, vx: p.vx, vy: p.vy, life: p.life, max: p.life, size: (p.r / 26) * (spark ? 0.38 : 1), grav: 480 });
+    }
+    const confTex = [1, 2, 3, 4].map(k => artTex('tint/confetti' + k));
+    while (confetti.length) {
+      const c = confetti.pop();
+      const ct = confTex[Math.floor(Math.random() * 4)];
+      const sp = new PIXI.Sprite(ct || PX.rectTex);
+      sp.anchor.set(0.5);
+      sp.tint = hexNum(c.color);
+      sp.rotation = c.rot;
+      PX.fxLayer.addChild(sp);
+      PX.particles.push({ sp, x: c.x, y: c.y, vx: c.vx, vy: c.vy, life: c.life, max: c.life, size: (c.size / 26) * (ct ? 0.16 : 1), grav: 520, vr: c.vrot });
+    }
+  }
+
+  function drawAimPixi() {
+    const g = PX.aimG;
+    g.clear();
+    const bg = PX.bandG;
+    bg.clear();
+    PX.elastic.visible = false;
+    // Ghost trail of the previous throw (dashed)
+    if (ghostTrail.length > 1) {
+      for (let i = 1; i < ghostTrail.length; i += 2) {
+        const a = ghostTrail[i - 1], b = ghostTrail[i];
+        g.moveTo(a.x, a.y).lineTo(b.x, b.y);
+      }
+      g.stroke({ width: 3, color: 0x1b1d24, alpha: 0.28 });
+    }
+
+    const hand = getHandPos();
+    const off = pullOffsetWorld();
+    const aiming = (phase === 'aim' || phase === 'streaming');
+    if (level.mode !== 'stream' && PX.heldItem.children[0] && PX.heldType !== curProjType()) {
+      PX.heldType = curProjType();
+      PX.heldItem.children[0].texture = getProjTexture(PX.heldType);
+    }
+    PX.heldItem.visible = aiming && level.mode !== 'stream' && energyLeft > 0;
+    const pulling = off && pull.valid;
+
+    // Held item: bobs in the hand, follows the finger while pulling
+    let hx = hand.x, hy = hand.y;
+    if (off) { hx += off.x; hy += off.y; }
+    else hy += Math.sin(time * 4) * 2;
+    PX.heldItem.position.set(hx, hy);
+    PX.heldItem.rotation = off ? Math.atan2(off.y, off.x) * 0.2 : Math.sin(time * 2) * 0.1;
+
+    if (!aiming) return;
+
+    // Rubber band (two strands) while pulling
+    if (off && level.mode !== 'stream') {
+      const tension = Math.min(1, Math.hypot(off.x, off.y) / 110);
+      const col = tension < 0.5 ? 0x8b5a2b : tension < 0.85 ? 0xf59e0b : 0xef4444;
+      const et = artTex('fx/elastic');
+      if (et) {
+        // rubber band stretched from the hand to the held item, thinner as it stretches
+        const dx = hx - hand.x, dy = hy - hand.y, dist = Math.hypot(dx, dy);
+        PX.elastic.texture = et;
+        PX.elastic.visible = true;
+        PX.elastic.position.set(hand.x - (dx / (dist || 1)) * 10, hand.y - (dy / (dist || 1)) * 10);
+        PX.elastic.rotation = Math.atan2(dy, dx);
+        PX.elastic.width = dist + 22;
+        PX.elastic.height = 22 - tension * 10;
+        PX.elastic.tint = tension > 0.85 ? 0xffb4b4 : 0xffffff;
+      } else {
+        bg.moveTo(hand.x - 6, hand.y - 8).lineTo(hx, hy).stroke({ width: 7 - tension * 3, color: 0x1b1d24 });
+        bg.moveTo(hand.x + 6, hand.y + 6).lineTo(hx, hy).stroke({ width: 7 - tension * 3, color: 0x1b1d24 });
+        bg.moveTo(hand.x - 6, hand.y - 8).lineTo(hx, hy).stroke({ width: 4 - tension * 2, color: col });
+        bg.moveTo(hand.x + 6, hand.y + 6).lineTo(hx, hy).stroke({ width: 4 - tension * 2, color: col });
+      }
+      // Power ring
+      bg.arc(hand.x, hand.y, 34, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * pull.power)
+        .stroke({ width: 6, color: pull.power > 0.85 ? 0xef4444 : pull.power > 0.5 ? 0xf59e0b : 0x22c55e, alpha: 0.9 });
+    }
+
+    // Trajectory preview (only while pulling in slingshot mode; always in precision/stream mode)
+    const showPreview = pulling || document.body.classList.contains('precision') || level.mode === 'stream';
+    if (!showPreview) return;
+    const v = launchVelocity();
+    const pType = PROJECTILE_TYPES[curProjType()];
+    const steps = previewSteps();
+    let x = hand.x, y = hand.y, vx = v.vx, vy = v.vy;
+    const sdt = 0.032;
+    for (let i = 0; i < steps; i++) {
+      vx += currentWindX * pType.windScale * sdt;
+      vy += pType.gravity * sdt;
+      x += vx * sdt;
+      y += vy * sdt;
+      if (y > GROUND_Y) break;
+      const a = 0.9 - (i / steps) * 0.7;
+      g.circle(x, y, 5.5 - (i / steps) * 2.5).fill({ color: 0xffffff, alpha: a }).stroke({ width: 2, color: 0x1b1d24, alpha: a });
+    }
+  }
+
+  function drawProjectilePixi(dt) {
+    const tg = PX.trailG, sg = PX.shadowG;
+    tg.clear(); sg.clear();
+    PX.projVel.visible = !!projectile;
+    if (projectile && PX.projType !== projectile.type) {
+      PX.projType = projectile.type;
+      PX.projSpin.texture = getProjTexture(projectile.type);
+    }
+    if (projectile) {
+      PX.trail.push({ x: projectile.x, y: projectile.y });
+      if (PX.trail.length > 16) PX.trail.shift();
+      const speed = Math.hypot(projectile.vx, projectile.vy);
+      const va = Math.atan2(projectile.vy, projectile.vx);
+      const st = 1 + Math.min(0.35, speed / 2600);
+      PX.projVel.position.set(projectile.x, projectile.y);
+      PX.projVel.rotation = va;
+      PX.projVel.scale.set(st, 1 / st);
+      PX.projSpin.rotation = projectile.rot - va;
+      // ground shadow
+      const hRatio = Math.max(0.22, 1 - Math.max(0, GROUND_Y - projectile.y) / 480);
+      sg.ellipse(projectile.x, GROUND_Y + 2, 22 * hRatio, 6 * hRatio).fill({ color: 0x1b1d24, alpha: 0.22 * hRatio });
+    } else if (PX.trail.length) {
+      PX.trail.shift();
+    }
+    // Tapered speed trail
+    for (let i = 1; i < PX.trail.length; i++) {
+      const a = PX.trail[i - 1], b = PX.trail[i];
+      const k = i / PX.trail.length;
+      tg.moveTo(a.x, a.y).lineTo(b.x, b.y).stroke({ width: 2 + k * 12, color: 0xffffff, alpha: k * 0.55, cap: 'round' });
+    }
+    // Water stream (bonus level)
+    const wg = PX.streamG;
+    wg.clear();
+    const dropTex = artTex('fx/pee-drop');
+    const pool = PX.dropLayer.children;
+    let used = 0;
+    for (const sp of streamParticles) {
+      if (dropHiddenByRim(sp)) continue;
+      if (dropTex) {
+        if (used >= pool.length) { const d = new PIXI.Sprite(dropTex); d.anchor.set(0.5); PX.dropLayer.addChild(d); }
+        const d = pool[used++];
+        d.texture = dropTex;
+        d.visible = true;
+        d.position.set(sp.x, sp.y);
+        d.rotation = Math.atan2(sp.vy, sp.vx) - Math.PI / 2;
+        d.scale.set(18 / dropTex.width);
+        continue;
+      }
+      wg.circle(sp.x, sp.y, 7.8).fill(0xfde047).stroke({ width: 1.6, color: 0xa16207 });
+      wg.circle(sp.x - 2.5, sp.y - 2.5, 2.4).fill({ color: 0xffffff, alpha: 0.85 });
+    }
+    for (let i = used; i < pool.length; i++) pool[i].visible = false;
+    // Front lip of the goal over the drops
+    const gf = goalFrontPlacement();
+    const fs = PX.goalFront;
+    if (gf) {
+      const tx = artTex(Art.GOAL_FRONTS[level.target.type]);
+      if (tx) {
+        fs.texture = tx; fs.visible = true;
+        fs.position.set(gf.x, gf.y);
+        fs.scale.set(gf.w / tx.width, gf.h / tx.height);
+      } else fs.visible = false;
+    } else fs.visible = false;
+  }
+
+  // ---- Input Wiring ----
+  angleSlider.addEventListener('input', () => {
+    angleDeg = parseFloat(angleSlider.value);
+    syncSliderLabels();
+  });
+  powerSlider.addEventListener('input', () => {
+    powerPct = parseFloat(powerSlider.value);
+    syncSliderLabels();
+  });
+
+  btnGo.addEventListener('click', startAction);
+
+  // ---- Slingshot input (Angry Birds style): drag BACK anywhere on the stage, release to throw ----
+  const pull = { active: false, sx: 0, sy: 0, cx: 0, cy: 0, power: 0, valid: false, lastTick: 0, id: null };
+  function maxPullPx() {
+    const r = canvas.getBoundingClientRect();
+    return Math.max(90, Math.min(200, r.height * 0.36));
+  }
+  function updatePullAim() {
+    const dx = pull.sx - pull.cx; // launch direction = opposite of drag
+    const dy = pull.sy - pull.cy;
+    const dist = Math.hypot(dx, dy);
+    pull.power = Math.min(1, dist / maxPullPx());
+    if (dist < 14) { pull.valid = false; return; }
+    let ang = (Math.atan2(-dy, dx) * 180) / Math.PI; // screen y is down
+    if (ang > 90 || ang < -90) ang = ang > 0 ? 85 : 5; // pulled the wrong way → clamp
+    angleDeg = Math.max(5, Math.min(85, ang));
+    powerPct = 15 + pull.power * 85;
+    pull.valid = pull.power >= 0.12;
+    angleSlider.value = Math.round(angleDeg);
+    powerSlider.value = Math.round(powerPct);
+    syncSliderLabels();
+    if (Math.abs(pull.power - pull.lastTick) > 0.06) {
+      pull.lastTick = pull.power;
+      SoundFX.stretch(pull.power);
+    }
+  }
+  // Offset of the held item from the hand, in world units (for drawing the rubber band)
+  function pullOffsetWorld() {
+    if (!pull.active) return null;
+    let ox = (pull.cx - pull.sx) / viewScale;
+    let oy = (pull.cy - pull.sy) / viewScale;
+    const maxW = maxPullPx() / viewScale;
+    const d = Math.hypot(ox, oy);
+    const lim = Math.min(maxW, 120);
+    if (d > lim) { ox = (ox / d) * lim; oy = (oy / d) * lim; }
+    return { x: ox * 0.75, y: oy * 0.75 };
+  }
+
+  function startStream() {
+    if (level.mode !== 'stream' || phase === 'ended' || phase === 'scold' || energyLeft <= 0) return;
+    if (!zipped) { zipped = true; SoundFX.zip(); }
+    phase = 'streaming';
+    btnGo.textContent = 'STOP';
+    btnGo.classList.add('stop');
+  }
+  function stopStream() {
+    if (phase !== 'streaming') return;
+    phase = 'aim';
+    btnGo.textContent = 'GO';
+    btnGo.classList.remove('stop');
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    if (!playingStarted) return;
+    if (phase !== 'aim' && phase !== 'streaming') return;
+    if (pull.active) return;
+    SoundFX.unlock();
+    pull.active = true;
+    pull.id = e.pointerId;
+    pull.sx = pull.cx = e.clientX;
+    pull.sy = pull.cy = e.clientY;
+    pull.valid = false;
+    pull.lastTick = 0;
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+    tutorialSeen = true;
+    if (level.mode === 'stream') startStream();
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    if (!pull.active || e.pointerId !== pull.id) return;
+    pull.cx = e.clientX;
+    pull.cy = e.clientY;
+    updatePullAim();
+  });
+  function endPull(cancelled) {
+    if (!pull.active) return;
+    pull.active = false;
+    if (level.mode === 'stream') { stopStream(); return; }
+    if (!cancelled && pull.valid && phase === 'aim') {
+      SoundFX.release(pull.power);
+      releaseKick = 1;
+      startAction();
+    } else if (Math.hypot(pull.cx - pull.sx, pull.cy - pull.sy) >= 14) {
+      SoundFX.cancel();
+      showToast('ยกเลิกการโยน (ดึงไม่แรงพอ)', '', 0.9);
+    }
+  }
+  canvas.addEventListener('pointerup', (e) => { if (e.pointerId === pull.id) endPull(false); });
+  canvas.addEventListener('pointercancel', () => endPull(true));
+
+  document.getElementById('btnStartPlay').addEventListener('click', () => {
+    SoundFX.unlock();
+    SoundFX.click();
+    playingStarted = true;
+    titleOverlay.classList.add('hidden');
+    loadLevel(firstUnfinishedIdx(), false);
+  });
+  // Exit: back to the title screen (progress is already saved); leaves full screen too
+  document.getElementById('btnExit').addEventListener('click', () => {
+    SoundFX.click();
+    if (phase === 'streaming') { try { stopStream(); } catch (_) {} }
+    playingStarted = false;
+    pull.active = false;
+    for (const m of [resultModal, levelsModal, document.getElementById('characterModal')]) if (m) m.classList.add('hidden');
+    titleOverlay.classList.remove('hidden');
+    try {
+      if (document.fullscreenElement) document.exitFullscreen();
+      else if (document.webkitFullscreenElement) document.webkitExitFullscreen();
+    } catch (_) {}
+  });
+  document.getElementById('btnOpenStudioFromTitle').addEventListener('click', () => {
+    SoundFX.click();
+    studio.open('player');
+  });
+  document.getElementById('btnCharacters').addEventListener('click', () => {
+    SoundFX.click();
+    studio.open('player');
+  });
+  document.getElementById('btnAimHelp').addEventListener('click', (e) => {
+    SoundFX.click();
+    showLongAim = !showLongAim;
+    e.currentTarget.classList.toggle('active', showLongAim);
+    showToast(showLongAim ? 'เปิดเส้นช่วยเล็งยาวแล้ว 👁️' : 'ปิดเส้นช่วยเล็งยาวแล้ว', '', 1.2);
+  });
+  function syncAudioButtons() {
+
+    document.getElementById('btnMusic').classList.toggle('off', !SoundFX.musicOn());
+    document.getElementById('btnMute').classList.toggle('off', !SoundFX.sfxOn());
+  }
+  syncAudioButtons();
+  document.getElementById('btnMute').addEventListener('click', () => {
+    SoundFX.toggleSfx();
+    syncAudioButtons();
+  });
+  document.getElementById('btnMusic').addEventListener('click', () => {
+    const on = SoundFX.toggleMusic();
+    if (on) SoundFX.startMusic(songForLevel(level));
+    syncAudioButtons();
+    showToast(on ? '🎵 เปิดเพลงประกอบ' : 'ปิดเพลงประกอบแล้ว', '', 1.1);
+  });
+  document.getElementById('btnPrecision').addEventListener('click', (e) => {
+    SoundFX.click();
+    const on = document.body.classList.toggle('precision');
+    e.currentTarget.classList.toggle('active', on);
+    try { localStorage.setItem('zian_yon_precision', on ? '1' : '0'); } catch (_) {}
+    resizeCanvas();
+    showToast(on ? '🎚️ โหมดเล็งละเอียด: ใช้แถบมุม/แรง + ปุ่ม GO ได้' : 'กลับไปโหมดหนังสติ๊ก (ลากถอยหลังแล้วปล่อย)', '', 1.8);
+  });
+  try {
+    if (localStorage.getItem('zian_yon_precision') === '1') {
+      document.body.classList.add('precision');
+      document.getElementById('btnPrecision').classList.add('active');
+    }
+  } catch (_) {}
+  document.getElementById('btnRetry').addEventListener('click', () => {
+    SoundFX.click();
+    loadLevel(currentLevelIdx, true);
+  });
+  // Full screen (where the browser allows it; iPhone Safari does not, so the button stays hidden there)
+  {
+    const fsBtn = document.getElementById('btnFullscreen');
+    const root = document.documentElement;
+    const req = root.requestFullscreen || root.webkitRequestFullscreen;
+    if (fsBtn && req && (document.fullscreenEnabled || document.webkitFullscreenEnabled)) {
+      fsBtn.classList.remove('hidden');
+      fsBtn.addEventListener('click', () => {
+        SoundFX.click();
+        const isFs = document.fullscreenElement || document.webkitFullscreenElement;
+        try {
+          if (isFs) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+          else {
+            const p = req.call(root);
+            if (p && p.then) p.then(() => { try { screen.orientation.lock('landscape').catch(() => {}); } catch (_) {} }).catch(() => fsBtn.classList.add('hidden'));
+          }
+        } catch (_) { fsBtn.classList.add('hidden'); }
+      });
+      document.addEventListener('fullscreenchange', () => setTimeout(resizeCanvas, 60));
+    }
+  }
+  document.getElementById('btnResultRetry').addEventListener('click', () => {
+    SoundFX.click();
+    loadLevel(currentLevelIdx, true);
+  });
+  document.getElementById('btnResultNext').addEventListener('click', () => {
+    SoundFX.click();
+    const t = parseInt(document.getElementById('btnResultNext').dataset.target, 10);
+    loadLevel(Number.isFinite(t) && t >= 0 ? t : currentLevelIdx + 1, false);
+  });
+
+  // Level map: nodes along the path on the art map (percent of the map image)
+  const MAP_NODES = { // pin tip positions on map-v2 (percent of the image)
+    'w1-1': [18.8, 49.4],
+    'w1-2': [10.3, 53.8],
+    'w1-3': [5.9, 65.6],
+    'w1-4': [10.9, 76.5],
+    'w1-5': [20.9, 78.1],
+    'w1-6': [30.6, 75.0],
+    'w2-1': [40.0, 62.5],
+    'w2-2': [47.5, 58.1],
+    'w2-3': [53.8, 78.1],
+    'w2-4': [62.5, 73.1],
+    'w3-1': [71.2, 60.0],
+    'w3-2': [74.4, 48.1],
+    'w3-3': [69.4, 38.8],
+    'w3-4': [90.0, 41.9],
+    'pee-1': [81.2, 83.1],
+    'pee-2': [79.1, 30.6],
+    'pee-3': [86.2, 50.0],
+    'pee-4': [84.7, 11.9],
+    'pee-5': [50.0, 40.6],
+  };
+  let mapSelected = -1;
+  function renderMapInfo(i) {
+    const info = document.getElementById('mapInfo');
+    const lv = LEVELS[i];
+    if (!lv) { info.innerHTML = '<span class="map-hint">แตะหมุดบนแผนที่เพื่อเลือกด่าน</span>'; return; }
+    const open = isUnlocked(i);
+    const w = (typeof WORLDS !== 'undefined' && WORLDS.find(x => x.id === lv.world)) || { name: '' };
+    const stars = progress[lv.id] || 0;
+    info.className = 'map-info ' + (!open ? 'is-locked' : i === currentLevelIdx ? 'is-current' : stars ? 'is-done' : 'is-open');
+    info.innerHTML = `
+      <img class="map-world-ico" src="${WORLD_ICONS[lv.world] || WORLD_ICONS[1]}" alt="" />
+      <div class="map-info-text">
+        <div class="map-info-world">${w.name} • ด่าน ${i + 1}</div>
+        <div class="map-info-title">${lv.title}</div>
+        <div class="map-info-tags">${open ? (lv.tags || []).map(t => `<span>${t}</span>`).join('') : `<span>${lv.unlockAfter ? 'ผ่าน "' + ((LEVELS.find(x => x.id === lv.unlockAfter) || {}).title || '') + '" ก่อน' : 'ผ่านด่านก่อนหน้าก่อนนะ'}</span>`}</div>
+      </div>
+      <div class="map-info-stars">${starsHtml(stars)}</div>
+      <button class="primary-btn map-play" id="btnMapPlay" ${open ? '' : 'disabled'}>${open ? 'เล่น' : 'ล็อกอยู่'}</button>`;
+    const btn = document.getElementById('btnMapPlay');
+    if (open) btn.onclick = () => {
+      SoundFX.click();
+      playingStarted = true;
+      titleOverlay.classList.add('hidden');
+      levelsModal.classList.add('hidden');
+      loadLevel(i, false);
+    };
+  }
+  function openLevelsModal() {
+    SoundFX.click();
+    resultModal.classList.add('hidden');
+    levelsGrid.innerHTML = '';
+    let totalStars = 0;
+    LEVELS.forEach((lv, i) => {
+      const stars = progress[lv.id] || 0;
+      totalStars += stars;
+      const open = isUnlocked(i);
+      const pos = MAP_NODES[lv.id] || [5 + i * 5, 90];
+      const node = document.createElement('button');
+      node.className = `level-tile map-node w${lv.world}` + (i === currentLevelIdx ? ' current' : '') + (open ? '' : ' locked') + (stars ? ' done' : '');
+      node.style.left = pos[0] + '%';
+      node.style.top = pos[1] + '%';
+      node.setAttribute('aria-label', `ด่าน ${i + 1}: ${lv.title}`);
+      const pin = !open ? 'grey' : { 1: 'yellow', 2: 'sky-blue', 3: 'pink-red', 4: 'lime-green' }[lv.world] || 'yellow';
+      node.style.backgroundImage = `url(assets/Art/web/pin-${pin}.png)`;
+      node.innerHTML = open
+        ? `<span class="node-num">${i + 1}</span><span class="node-stars">${starsHtml(stars)}</span>`
+        : `<img class="node-lock" src="assets/Art/web/ui-lock.png" alt="ล็อก" />`;
+      node.onclick = () => {
+        SoundFX.click();
+        mapSelected = i;
+        levelsGrid.querySelectorAll('.map-node').forEach(n => n.classList.remove('selected'));
+        node.classList.add('selected');
+        renderMapInfo(i);
+      };
+      levelsGrid.appendChild(node);
+    });
+    mapSelected = currentLevelIdx;
+    const cur = levelsGrid.children[currentLevelIdx];
+    if (cur) cur.classList.add('selected');
+    renderMapInfo(currentLevelIdx);
+    const h2 = levelsModal.querySelector('h2');
+    if (h2) h2.innerHTML = `เลือกด่าน <span class="map-total">${STAR_IMG} ${totalStars}/${LEVELS.length * 3}</span>`;
+    levelsModal.classList.remove('hidden');
+  }
+
+  document.getElementById('btnLevels').addEventListener('click', openLevelsModal);
+  document.getElementById('btnHome').addEventListener('click', openLevelsModal);
+
+  document.querySelectorAll('[data-close]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      SoundFX.click();
+      document.getElementById(btn.dataset.close).classList.add('hidden');
+    });
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.target.tagName === 'INPUT') return;
+    if (e.code === 'Space') { e.preventDefault(); SoundFX.unlock(); startAction(); }
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (e.key === 'ArrowUp') angleDeg = Math.min(85, angleDeg + 1);
+      if (e.key === 'ArrowDown') angleDeg = Math.max(5, angleDeg - 1);
+      if (e.key === 'ArrowRight') powerPct = Math.min(100, powerPct + 1);
+      if (e.key === 'ArrowLeft') powerPct = Math.max(15, powerPct - 1);
+      angleSlider.value = Math.round(angleDeg);
+      powerSlider.value = Math.round(powerPct);
+      syncSliderLabels();
+    }
+    if (e.key === 'r' || e.key === 'R') loadLevel(currentLevelIdx, true);
+  });
+
+  document.getElementById('btnAllowPortrait').addEventListener('click', () => {
+    document.body.classList.add('allow-portrait');
+  });
+
+  // When art finishes loading, rebuild the baked layers / textures that used the fallback drawing
+  let artRefreshTimer = null;
+  Art.onLoad(() => {
+    clearTimeout(artRefreshTimer);
+    artRefreshTimer = setTimeout(() => {
+      if (!PX) return;
+      PX.projTex = {};
+      PX.artTex = {};
+      PX.heldType = null;
+      PX.projType = null;
+      PX.coinTex = makeCoinTexture();
+      try { pixiOnLevelLoad(); } catch (e) { console.warn('art refresh', e); }
+    }, 150);
+  });
+  // Preload the shared art while the title screen is up
+  {
+    const startBtn = document.getElementById('btnStartPlay');
+    const label = startBtn.textContent;
+    const ids = Art.commonIds().concat(Art.sceneIds(LEVELS[0].scene));
+    Art.loadMany(ids, (n, total) => {
+      if (n < total) startBtn.textContent = `${label} (โหลดภาพ ${Math.round((n / total) * 100)}%)`;
+      else startBtn.textContent = label;
+    });
+  }
+
+  if (/[?&]debug=1/.test(location.search)) {
+    window.__zy = { win: () => triggerWin(), fail: () => triggerFail('😵', 'พลาดเป้า!', 'ทดสอบหน้าแพ้'), mom: () => momState.state, phase: () => phase, item: () => curProjType(), seq: () => seqIdx, st: () => ({ hits: streamHits, mess: messCount, wx: walkerState && Math.round(walkerState.x), wind: Math.round(currentWindX), e: Math.round(energyLeft), time: +time.toFixed(2) }) };
+  }
+
+  // Main loop
+  if (PX) {
+    try { initPixiScene(); } catch (e) { console.error('Pixi scene init failed', e); }
+  }
+  loadLevel(0);
+  let lastTs = performance.now();
+  // Fixed 60Hz physics step: identical throws on fast and slow devices
+  const STEP = 1 / 60;
+  let acc = 0;
+  function loop(ts) {
+    const dt = Math.min(0.25, Math.max(0, (ts - lastTs) / 1000));
+    lastTs = ts;
+    acc += dt;
+    let n = 0;
+    while (acc >= STEP && n < 8) {
+      update(STEP);
+      acc -= STEP;
+      n++;
+    }
+    if (n === 8) acc = 0;
+    if (PX) renderPixi(dt); else render();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();

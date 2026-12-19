@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#1b1d24" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="เซียนโยน" />
+  <title>เซียนโยน — ขี้เกียจเดินไปทิ้ง</title>
+  <meta name="claude:search" content="Casual Thai cartoon throwing game in the style of Angry Birds: pull back and release to toss laundry, trash and toys into baskets and bins without getting caught by mom, plus bonus aim-the-pee levels. 19 levels across a home, a market and an office, with your own face photo on the characters." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Kanit:wght@400;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="icon-180.png" />
+  <link rel="icon" href="assets/Art/web/favicon.png" />
+</head>
+<body>
+  <div id="app">
+    <!-- Top HUD -->
+    <header class="hud-top">
+      <div class="hud-left">
+        <button class="brand-logo" id="btnHome" title="เลือกด่าน" aria-label="เซียนโยน: เลือกด่าน">
+          <img src="assets/Art/web/logo.png" alt="เซียนโยน" />
+        </button>
+        <button class="art-btn exit-btn" id="btnExit" title="ออกจากเกม (กลับหน้าแรก)" aria-label="ออกจากเกม"><svg viewBox="0 0 48 48" aria-hidden="true"><rect x="3" y="3" width="42" height="42" rx="12" fill="#fee2e2" stroke="#1b1d24" stroke-width="3.5"/><path d="M27 14h-9a3 3 0 0 0-3 3v14a3 3 0 0 0 3 3h9" fill="none" stroke="#1b1d24" stroke-width="3.5" stroke-linecap="round"/><path d="M24 24h13M32 18l6 6-6 6" fill="none" stroke="#dc2626" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <div class="sliders-box">
+          <label class="slider-row">
+            <span class="slider-label">ANGLE</span>
+            <input type="range" id="angleSlider" min="5" max="85" value="42" />
+            <span class="slider-val" id="angleVal">42°</span>
+          </label>
+          <label class="slider-row">
+            <span class="slider-label">POWER</span>
+            <input type="range" id="powerSlider" min="15" max="100" value="60" />
+            <span class="slider-val" id="powerVal">60%</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="hud-center">
+        <div class="level-badge"><img class="world-ico" id="worldIco" src="assets/Art/web/ui-home.png" alt="" /><span id="levelBadge">ด่าน 1</span></div>
+        <div class="level-title" id="levelTitle">ห้องนอน: โยนเสื้อลงตะกร้า</div>
+      </div>
+
+      <div class="hud-right">
+        <button class="art-btn" id="btnCharacters" title="แต่งตัวละคร / อัปโหลดหน้า" aria-label="แต่งหน้า"><img src="assets/Art/web/ui-face.png" alt="" /></button>
+        <button class="art-btn" id="btnLevels" title="เลือกด่าน" aria-label="แผนที่ด่าน"><img src="assets/Art/web/ui-map.png" alt="" /></button>
+        <button class="art-btn" id="btnAimHelp" title="เปิด/ปิดเส้นช่วยเล็งยาว" aria-label="เส้นช่วยเล็ง"><img id="aimHelpIcon" src="assets/Art/web/ui-eye.png" alt="" /></button>
+        <button class="art-btn" id="btnPrecision" title="โหมดเล็งละเอียด (แถบมุม/แรง + ปุ่ม GO)" aria-label="เล็งละเอียด"><img src="assets/Art/web/ui-sliders.png" alt="" /></button>
+        <button class="art-btn" id="btnMusic" title="เปิด/ปิดเพลงประกอบ" aria-label="เพลง"><img id="musicIcon" src="assets/Art/web/ui-music.png" alt="" /></button>
+        <button class="art-btn" id="btnMute" title="เปิด/ปิดเสียงเอฟเฟกต์" aria-label="เสียง"><img id="muteIcon" src="assets/Art/web/ui-speaker.png" alt="" /></button>
+        <button class="art-btn fs-btn hidden" id="btnFullscreen" title="เต็มจอ" aria-label="เต็มจอ"><svg viewBox="0 0 48 48" aria-hidden="true"><rect x="3" y="3" width="42" height="42" rx="12" fill="#fff6e3" stroke="#1b1d24" stroke-width="3.5"/><path d="M14 20v-6h6M34 20v-6h-6M14 28v6h6M34 28v6h-6" fill="none" stroke="#1b1d24" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <button class="go-btn" id="btnGo">GO</button>
+      </div>
+    </header>
+
+    <!-- Game Canvas Stage -->
+    <main class="stage-wrap">
+      <canvas id="gameCanvas"></canvas>
+
+      <!-- Floating status banner (e.g. Mom warning / Near miss / Score toast) -->
+      <div id="toastBanner" class="toast-banner hidden"></div>
+
+      <!-- Bottom HUD overlay -->
+      <footer class="hud-bottom">
+        <div class="energy-box">
+          <span class="energy-label" id="energyLabel">พลังขี้เกียจ</span>
+          <div class="energy-bar-track">
+            <div class="energy-bar-fill" id="energyFill"></div>
+          </div>
+          <span class="energy-text" id="energyText">3/3</span>
+        </div>
+
+        <div class="projectile-chip" id="projectileChip">
+          <span id="projIcon">👕</span>
+          <span id="projName">เสื้อยืด</span>
+        </div>
+
+        <div class="hint-chip" id="hintChip">ลากถอยหลังแล้วปล่อยนิ้ว เหมือนหนังสติ๊ก!</div>
+
+        <div class="bottom-actions">
+          <button class="art-btn" id="btnRetry" title="เริ่มด่านนี้ใหม่ (R)" aria-label="เริ่มใหม่"><img src="assets/Art/web/ui-restart.png" alt="" /></button>
+        </div>
+      </footer>
+
+      <!-- Start / Title Screen -->
+      <div id="titleOverlay" class="overlay-backdrop">
+        <div class="title-card">
+          <h1 class="game-logo"><img src="assets/Art/web/logo.png" alt="เซียนโยน" /></h1>
+          <p class="game-subtitle">ขี้เกียจเดินไปทิ้ง • ใส่หน้าตัวเอง แม่ พ่อ หัวหน้า แมว นก ได้!</p>
+          <div class="title-features">
+            <span>🌬️ ลม & พัดลม</span>
+            <span>🐱 แมวกระโดด</span>
+            <span>🐦 นกบินป่วน</span>
+            <span>👩 แม่เดินมาด่า</span>
+            <span>👕 ถอดแล้วโยน</span>
+            <span>🚽 ยืนฉี่ 5 ที่</span>
+          </div>
+          <div class="title-buttons">
+            <button class="primary-btn big play-btn" id="btnStartPlay">เริ่มเล่นเลย</button>
+            <button class="secondary-btn big cam-btn" id="btnOpenStudioFromTitle">อัปโหลดหน้าตัวละคร</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Level Select Modal -->
+      <div id="levelsModal" class="overlay-backdrop hidden">
+        <div class="map-card">
+          <div class="modal-header">
+            <h2>เลือกด่าน</h2>
+            <button class="close-btn" data-close="levelsModal" aria-label="ปิด">✕</button>
+          </div>
+          <div class="map-wrap">
+            <img class="map-img" src="assets/Art/web/map-v2.jpg" alt="" />
+            <div id="levelsGrid" class="map-nodes"></div>
+          </div>
+          <div class="map-info" id="mapInfo"></div>
+        </div>
+      </div>
+
+      <!-- Result Modal (Win / Fail) -->
+      <div id="resultModal" class="overlay-backdrop hidden">
+        <div class="comic-card result-card">
+          <div id="resultEmoji" class="result-emoji">🎉</div>
+          <div class="result-ribbon" id="resultRibbon"><h2 id="resultTitle" class="result-title">ลงเป้าสวยงาม!</h2></div>
+          <p id="resultMessage" class="result-message">ขี้เกียจอย่างมีระดับ</p>
+          <div id="resultStars" class="result-stars">⭐⭐⭐</div>
+          <div id="resultStats" class="result-stats"></div>
+          <div class="result-buttons">
+            <button class="secondary-btn" id="btnResultRetry"><img class="btn-ico" src="assets/Art/web/ui-restart.png" alt="" />เล่นอีกครั้ง</button>
+            <button class="primary-btn" id="btnResultNext">ด่านถัดไป<img class="btn-ico" src="assets/Art/web/ui-play.png" alt="" /></button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Character Studio Modal -->
+      <div id="characterModal" class="overlay-backdrop hidden">
+        <div class="comic-card modal-card wide">
+          <div class="modal-header">
+            <h2>📸 แต่งหน้าตัวละคร (อัปโหลดรูปจริงได้!)</h2>
+            <button class="close-btn" data-close="characterModal">✕</button>
+          </div>
+          <p class="studio-note">รูปจะถูกประมวลผลและเก็บไว้ในเครื่องของคุณเท่านั้น (ไม่ส่งขึ้นเซิร์ฟเวอร์)</p>
+
+          <div class="slot-tabs" id="slotTabs">
+            <button class="slot-tab active" data-slot="player">🧑 คนเล่น</button>
+            <button class="slot-tab" data-slot="mom">👩 แม่</button>
+            <button class="slot-tab" data-slot="cat">🐱 แมว</button>
+            <button class="slot-tab" data-slot="bird">🐦 นก</button>
+            <button class="slot-tab" data-slot="dad">👨 พ่อ</button>
+            <button class="slot-tab" data-slot="boss">🧑‍💼 หัวหน้า</button>
+          </div>
+
+          <div class="studio-body">
+            <!-- Left: Crop & Preview Canvas -->
+            <div class="studio-preview-col">
+              <div class="crop-wrap">
+                <canvas id="cropCanvas" width="240" height="240"></canvas>
+                <div class="crop-tip" id="cropTip">ลากรูปเพื่อเลื่อนตำแหน่งหน้า</div>
+              </div>
+              <div class="crop-controls">
+                <label class="crop-slider">
+                  <span>ซูม</span>
+                  <input type="range" id="cropZoom" min="0.5" max="3" step="0.05" value="1" />
+                </label>
+                <label class="crop-slider">
+                  <span>หมุน</span>
+                  <input type="range" id="cropRotate" min="-180" max="180" step="1" value="0" />
+                </label>
+              </div>
+              <div class="upload-row">
+                <label class="primary-btn file-btn">
+                  <img class="btn-ico" src="assets/Art/web/ui-camera.png" alt="" />อัปโหลดรูป / ถ่ายภาพ
+                  <input type="file" id="photoUpload" accept="image/*" hidden />
+                </label>
+                <button class="secondary-btn" id="btnUsePreset">ใช้การ์ตูนเดิม</button>
+              </div>
+            </div>
+
+            <!-- Right: Name, Style, Presets -->
+            <div class="studio-settings-col">
+              <label class="field-group">
+                <span>ชื่อในเกม</span>
+                <input type="text" id="charNameInput" maxlength="20" placeholder="ตั้งชื่อฮาๆ..." />
+              </label>
+
+              <div class="field-group">
+                <span>สไตล์ภาพ (เวลาใช้รูปอัปโหลด)</span>
+                <div class="style-pills" id="stylePills">
+                  <button class="style-pill active" data-style="photo">ภาพจริงสติกเกอร์</button>
+                  <button class="style-pill" data-style="toon">การ์ตูนสีสด</button>
+                  <button class="style-pill" data-style="sketch">ขาวดำลายเส้น</button>
+                </div>
+              </div>
+
+              <div class="field-group">
+                <span>หน้าการ์ตูนสำเร็จรูป</span>
+                <div class="preset-grid" id="presetGrid"></div>
+              </div>
+
+              <div class="studio-footer-btns">
+                <button class="secondary-btn" id="btnResetChar">คืนค่าเริ่มต้น</button>
+                <button class="primary-btn" id="btnSaveChar">💾 บันทึกตัวละคร</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- Portrait phones: ask to rotate (can be dismissed) -->
+  <div class="rotate-overlay" id="rotateOverlay">
+    <div class="comic-card">
+      <img class="rotate-icon" src="assets/Art/web/fx-rotate.png" alt="" />
+      <h2 style="margin:6px 0">หมุนจอเป็นแนวนอน</h2>
+      <p style="margin:0 0 12px">เกมนี้เล่นแนวนอนจะเห็นฉากเต็มและเล็งง่ายกว่ามาก</p>
+      <button class="secondary-btn" id="btnAllowPortrait">เล่นแนวตั้งต่อ</button>
+    </div>
+  </div>
+
+  <script src="js/vendor/pixi.min.js"></script>
+  <script src="js/vendor/pixi-filters.js"></script>
+  <script src="js/audio.js"></script>
+  <script src="js/art-manifest.js"></script>
+  <script src="js/art.js"></script>
+  <script src="js/characters.js"></script>
+  <script src="js/levels.js"></script>
+  <script src="js/game.js"></script>
+</body>
+</html>
