@@ -136,6 +136,8 @@
   let tutorialSeen = false;
   let releaseKick = 0; // player squash after release
   let throwPoseT = 0, shockPoseT = 0, catSwipeT = 0, heroRunT = 0;
+  // art pack v3 mechanics state
+  let levelLoadTime = 0, liftFrame = 'open', ghostSide = 0, tunnelDark = 0, turbState = 'calm', turbT = 0, hiccupT = 0, hiccupKick = 0, walkerGrab = 0;
   let closeCallT = 0; // camera focus timer
 
   // Obstacles runtime
@@ -262,7 +264,7 @@
     targetX = level.target.x;
     sleeperAwake = false;
     seqIdx = 0; seqLanded = 0; floorPile = []; basketPile = []; undress = null;
-    outfit = level.sequence ? {
+    outfit = level.sequence && !level.noUndress ? {
       shirt: level.sequence.includes('shirt'),
       pants: level.sequence.includes('pants'),
       socks: Math.max(level.sequence.filter(x => x === 'sock').length, level.sequence.includes('shirt') ? 2 : 0),
@@ -272,6 +274,13 @@
     messCount = 0; puddles = []; streamEnded = false; zipped = false; walkerHitToast = 0;
     walkerState = level.walker ? { x: level.walker.minX, dir: 1 } : null;
     targetDir = 1;
+    // art pack v3 level mechanics
+    if (level.target._w0 == null) level.target._w0 = level.target.w;
+    level.target.w = level.target._w0;
+    if (level.target.slots) { targetX = level.target.slots[0]; level.target.filled = []; }
+    liftFrame = 'open'; ghostSide = 0; tunnelDark = 0; turbState = 'calm'; turbT = 0; hiccupT = 0; hiccupKick = 0;
+    walkerGrab = 0;
+    levelLoadTime = time;
     coins = (level.coins || []).map(c => ({ x: c.x, y: c.y, taken: false }));
 
     // Reset obstacles
@@ -319,13 +328,15 @@
   const WORLD_ICONS = {
     1: 'assets/Art/web/ui-home.png', 2: 'assets/Art/web/ui-storm.png',
     3: 'assets/Art/web/ui-scooter.png', 4: 'assets/Art/web/ui-bonus.png',
+    5: 'assets/Art/web/ui-world-office.png', 6: 'assets/Art/web/ui-world-travel.png',
+    7: 'assets/Art/web/ui-world-chaos.png', 8: 'assets/Art/web/ui-world-pee2.png',
   };
   const STAR_IMG = '<img class="star-ico" src="assets/Art/web/ui-star.png" alt="★" />';
   const EMPTY_IMG = '<img class="star-ico" src="assets/Art/web/ui-empty.png" alt="☆" />';
   function starsHtml(n) { return STAR_IMG.repeat(n) + EMPTY_IMG.repeat(3 - n); }
 
   function songForLevel(lv) {
-    return { 1: 'home', 2: 'chaos', 3: 'outside', 4: 'bonus' }[lv.world] || 'home';
+    return { 1: 'home', 2: 'chaos', 3: 'outside', 4: 'bonus', 5: 'home', 6: 'outside', 7: 'chaos', 8: 'bonus' }[lv.world] || 'home';
   }
 
   function syncSliderLabels() {
@@ -347,9 +358,66 @@
     }
   }
 
+  // Drunk: the aim drifts by itself (stream levels)
+  function drunkAngleOffset() {
+    const d = level.drunk;
+    if (!d) return 0;
+    return d.amp * (Math.sin(time * d.speed * 2.1) * 0.7 + Math.sin(time * d.speed * 3.3 + 1.3) * 0.3);
+  }
+  // Art pack v3 per-level mechanics: lift doors, double vision, tunnel, turbulence, hiccups
+  function updateV3Mechanics(dt) {
+    const t = level.target;
+    if (t.cycle) {
+      const c = t.cycle, k = time % c.period;
+      liftFrame = k < c.open ? 'open' : k < c.open + c.half ? 'half' : 'closed';
+      t.w = liftFrame === 'open' ? t._w0 : liftFrame === 'half' ? t._w0 * 0.38 : 0;
+    }
+    if (t.ghost && phase !== 'ended') {
+      const side = Math.floor(time / t.ghost.swap) % 2;
+      if (side !== ghostSide) {
+        ghostSide = side;
+        if (playingStarted && phase !== 'ended') showToast('😵‍💫 ตาลาย! โถสลับที่', '', 1.0);
+      }
+      targetX = ghostSide ? t.ghost.x : t.x;
+    }
+    if (level.tunnel) {
+      const k = time % level.tunnel.period;
+      const want = k > level.tunnel.period - level.tunnel.dark ? 1 : 0;
+      tunnelDark += (want - tunnelDark) * Math.min(1, dt * 5);
+    }
+    if (level.turbulence) {
+      const tb = level.turbulence, k = time % tb.period;
+      const prev = turbState;
+      turbState = k < tb.period - tb.warn - tb.dur ? 'calm' : k < tb.period - tb.dur ? 'warn' : 'shake';
+      if (turbState !== prev && playingStarted && phase !== 'ended') {
+        if (turbState === 'warn') { showToast('🔔 ไฟรัดเข็มขัดติด! หยุดฉี่ก่อน', 'danger', 1.1); SoundFX.rim(); }
+        if (turbState === 'shake') SoundFX.thud();
+      }
+      if (turbState === 'shake') {
+        shakeMag = Math.max(shakeMag, 9);
+        for (const sp of streamParticles) {
+          sp.vx += (Math.random() - 0.5) * tb.kick * dt * 6;
+          sp.vy += (Math.random() - 0.5) * tb.kick * dt * 6;
+        }
+      }
+    }
+    if (level.hiccup) {
+      hiccupT += dt;
+      if (hiccupKick > 0) hiccupKick -= dt;
+      if (hiccupT >= level.hiccup.period) {
+        hiccupT = 0; hiccupKick = 0.55;
+        if (playingStarted && phase !== 'ended') {
+          SoundFX.bounce();
+          for (const sp of streamParticles) if (sp.life > 2.6) { sp.vy -= 260; sp.vx += 120; }
+        }
+      }
+    }
+    if (walkerGrab > 0) walkerGrab -= dt;
+  }
+
   function launchVelocity() {
     const pType = PROJECTILE_TYPES[curProjType()];
-    const rad = (angleDeg * Math.PI) / 180;
+    const rad = ((angleDeg + (level.mode === 'stream' ? drunkAngleOffset() : 0)) * Math.PI) / 180;
     const speed = (powerPct / 100) * pType.maxSpeed;
     return {
       vx: Math.cos(rad) * speed,
@@ -430,6 +498,12 @@
     }
   }
   function startUndress() {
+    if (level.noUndress) {
+      // next coin (no clothes to take off): straight back to aiming
+      if (phase !== 'ended') { phase = 'aim'; btnGo.disabled = false; }
+      updateProjChip();
+      return;
+    }
     const item = curProjType();
     const info = UNDRESS_INFO[item] || { dur: 0.7, toast: '' };
     undress = { item, t: 0, dur: info.dur };
@@ -460,6 +534,8 @@
   }
   function nextSeqItem() {
     seqIdx++;
+    // alms bowls: one coin per bowl, left to right, hit or miss
+    if (level.target.slots && seqIdx < level.target.slots.length) targetX = level.target.slots[seqIdx];
     updateEnergyUI();
     if (seqIdx >= level.sequence.length) { finishSequence(); return; }
     startUndress();
@@ -476,6 +552,10 @@
   function onTargetHit(msg) {
     if (!level.sequence) { triggerWin(msg); return; }
     seqLanded++;
+    if (level.target.slots) {
+      if (!level.target.filled) level.target.filled = [];
+      level.target.filled.push(seqIdx);
+    }
     basketPile.push(curProjType());
     SoundFX.coin();
     fxEvent('basket', targetX, level.target.y);
@@ -608,7 +688,15 @@
     SoundFX.momScold();
 
     const momName = momDisplayName();
-    showToast(level.mode === 'stream' ? `⚠️ ${momName}เห็นแล้ว!! อายจัง!` : `⚠️ ${momName}เห็นแล้ว!! เตรียมรับรองเท้าแตะ!`, 'danger', 2.2);
+    if (level.mom.kind === 'momsit') {
+      // Mother's Day: no slipper, the surprise is just ruined
+      showToast(`😮 ${momName}หันมาเห็นก่อน!`, 'danger', 2.0);
+      ghostTrail = [...currentTrail];
+      projectile = null;
+      setTimeout(() => triggerFail('💐', level.mom.caughtTitle, level.mom.caughtMsg), 500);
+      return;
+    }
+    showToast(level.mode === 'stream' ? `⚠️ ${momName}เห็นแล้ว!! อายจัง!` : level.mom.caughtTitle ? `⚠️ ${level.mom.caughtTitle}` : `⚠️ ${momName}เห็นแล้ว!! เตรียมรับรองเท้าแตะ!`, 'danger', 2.2);
 
     // Launch flying slipper from Mom straight to Player!
     momState.slipper = {
@@ -724,6 +812,8 @@
       if (targetX < m.minX) { targetX = m.minX; targetDir = 1; }
     }
 
+    updateV3Mechanics(dt);
+
     // Fan oscillation
     if (level.fan) {
       const f = level.fan;
@@ -785,24 +875,24 @@
         const cyc = time % m.cycleSec;
         if (cyc < m.warnStart) {
           momState.state = 'hidden';
-          momState.x = WORLD_W + 120;
+          momState.x = m.fixedX || WORLD_W + 120;
           momEmotion = 'normal';
         } else if (cyc < m.watchStart) {
           momState.state = 'warning';
           const p = (cyc - m.warnStart) / (m.watchStart - m.warnStart);
-          momState.x = WORLD_W + 110 - p * 180;
-          if (playingStarted && time - momState.lastStepTime > 0.36) {
+          momState.x = m.fixedX || WORLD_W + 110 - p * 180;
+          if (!m.fixedX && playingStarted && time - momState.lastStepTime > 0.36) {
             momState.lastStepTime = time;
             SoundFX.momStep();
           }
         } else if (cyc < m.watchEnd) {
           momState.state = 'watching';
-          momState.x = WORLD_W - 75;
+          momState.x = m.fixedX || WORLD_W - 75;
           momEmotion = 'angry';
         } else {
           momState.state = 'leaving';
           const p = (cyc - m.watchEnd) / (m.cycleSec - m.watchEnd);
-          momState.x = WORLD_W - 75 + p * 200;
+          momState.x = m.fixedX || WORLD_W - 75 + p * 200;
           momEmotion = 'normal';
         }
 
@@ -825,6 +915,7 @@
           spawnBurst(level.playerX + 6, GROUND_Y - 132, '#ef4444', 18);
           const momName = momDisplayName();
           if (level.mode === 'stream') triggerFail('🧹', `${momName}จับได้!`, `ฉี่ไม่ยอมหยุดตอน${momName}เดินเข้ามา โดนไม้ถูพื้นฟาดเลย!`);
+          else if (level.mom.caughtMsg) triggerFail('😱', level.mom.caughtTitle, level.mom.caughtMsg);
           else triggerFail('🩴', `${momName}จับได้แล้ว!`, `โดนรองเท้าแตะของ${momName}บินใส่หน้าเต็มๆ!`);
         }
       }
@@ -1026,7 +1117,7 @@
           spawnBurst(projectile.x, projectile.y, '#ef4444', 16);
           ghostTrail = [...currentTrail];
           projectile = null;
-          const dn = CharacterStudio.get(sl.kind || 'dad').name;
+          const dn = sl.name || (CharacterStudio.get(sl.kind || 'dad') || { name: 'คน' }).name;
           showToast(`😡 ${dn}ตื่นแล้ว!!`, 'danger', 2);
           triggerFail('😡', `${dn}ตื่นแล้ว!`, sl.failMsg || `ปาโดน${dn}เต็มๆ ซวยแล้วงานนี้`);
           return;
@@ -1062,6 +1153,36 @@
         spawnBurst(birdState.x, birdState.y, '#fff', 14);
       }
 
+      // Walker in throw levels (office worker, monkey, grandma): touching them ends this throw
+      if (level.walker && walkerState && level.mode !== 'stream') {
+        const wk = level.walker;
+        if (projectile.x + pType.radius * 0.6 > walkerState.x - wk.w / 2 && projectile.x - pType.radius * 0.6 < walkerState.x + wk.w / 2 &&
+            projectile.y + pType.radius * 0.6 > wk.y && projectile.y < wk.y + wk.h) {
+          walkerHitToast = 1.6; walkerGrab = 1.2;
+          shakeMag = 12;
+          SoundFX.thud();
+          spawnBurst(projectile.x, projectile.y, wk.kind === 'grandma' ? '#60a5fa' : '#fde047', 16);
+          ghostTrail = [...currentTrail];
+          projectile = null;
+          if (wk.failOnHit) { triggerFail('😱', wk.hitMsg || `โดน${wk.name}!`, `ต้องหลบ${wk.name}ให้ได้นะ ลองจับจังหวะใหม่`); return; }
+          showToast('😵 ' + (wk.hitMsg || `โดน${wk.name}!`), 'danger', 1.6);
+          missShot(wk.hitMsg || `โดน${wk.name}!`);
+          return;
+        }
+      }
+      // Person targets (water balloon, cake): any touch on the box counts
+      if (level.target.hitBox) {
+        const tb = level.target;
+        if (Math.abs(projectile.x - targetX) < tb.w / 2 + pType.radius * 0.5 && projectile.y + pType.radius * 0.5 > tb.y && projectile.y < tb.y + tb.h) {
+          ghostTrail = [...currentTrail];
+          spawnBurst(projectile.x, projectile.y, pType.fragile ? '#60a5fa' : '#fbcfe8', 22);
+          projectile = null;
+          shakeMag = 10;
+          onTargetHit('โดนเต็มๆ! เป๊ะมาก');
+          return;
+        }
+      }
+
       // Right wall bounce (for fun trick shots!)
       if (projectile.x + pType.radius > WORLD_W - 14) {
         projectile.x = WORLD_W - 14 - pType.radius;
@@ -1089,8 +1210,18 @@
       const rimY = t.y - 10;
       const inner = halfW - 9;
       const dxT = projectile.x - targetX;
-      if (prevY <= rimY && projectile.y > rimY && projectile.vy > 0 && Math.abs(dxT) < inner) {
+      if (!t.hitBox && prevY <= rimY && projectile.y > rimY && projectile.vy > 0 && Math.abs(dxT) < inner) {
         const impact = Math.hypot(projectile.vx, projectile.vy);
+        if (level.quiet && impact > level.quiet && level.sleeper) {
+          sleeperAwake = true;
+          shakeMag = 14;
+          SoundFX.thud();
+          ghostTrail = [...currentTrail];
+          projectile = null;
+          showToast('📢 ตุ้บ! เสียงดังไป', 'danger', 1.6);
+          triggerFail('📢', 'เสียงดังไป! คนตื่นแล้ว', 'หนังสือตกลงรถเข็นแรงเกิน โยนโค้งสูงให้ค่อยๆ ตกลงไป');
+          return;
+        }
         if (pType.fragile && impact > pType.fragile) {
           breakProjectile(`แรงไป! ${pType.name}แตกคา${t.label || 'เป้า'}`);
           return;
@@ -1103,7 +1234,7 @@
         return;
       }
       // Rim edges: round bumpers (dramatic "ติดขอบ" bounces)
-      if (!(projectile.rimCd > 0)) {
+      if (!t.hitBox && !(projectile.rimCd > 0)) {
         for (const ex of [targetX - halfW, targetX + halfW]) {
           const ddx = projectile.x - ex, ddy = projectile.y - rimY;
           const d = Math.hypot(ddx, ddy);
@@ -1127,7 +1258,7 @@
         }
       }
       // Basket body sides are solid
-      if (projectile.y > rimY + 6 && projectile.y < GROUND_Y && Math.abs(dxT) < halfW + pType.radius * 0.5) {
+      if (!t.hitBox && projectile.y > rimY + 6 && projectile.y < GROUND_Y && Math.abs(dxT) < halfW + pType.radius * 0.5) {
         const side = Math.sign(dxT) || 1;
         projectile.x = targetX + side * (halfW + pType.radius * 0.5 + 1);
         projectile.vx = side * Math.abs(projectile.vx) * 0.45;
@@ -1923,7 +2054,7 @@
     }
     }
     // Zzz or warning label
-    const name = CharacterStudio.get(kind).name;
+    const name = sl.name || (CharacterStudio.get(kind) || { name: 'คน' }).name;
     if (kind === 'dad' && !sleeperAwake) {
       ctx.fillStyle = '#1e3a8a';
       ctx.font = '800 22px Kanit, sans-serif';
@@ -2098,6 +2229,7 @@
 
   function drawObstacles() {
     for (const obs of level.obstacles) {
+      if (obs.style === 'none') continue; // collision only: the furniture is painted into the scene
       if (drawObstacleArt(obs)) continue;
       if (obs.style === 'awning') { drawAwning(obs); continue; }
       if (obs.style === 'table') { drawTable(obs); continue; }
@@ -2257,7 +2389,7 @@
   // Goal image placed so its rim anchor sits on the physics rim (targetX, t.y - 10) and its
   // drawn opening matches the level's opening width (t.w / rimRatio).
   function placeGoalSprite(t, x, img, sp) {
-    const w = t.w / (sp.rimRatio || 0.8);
+    const w = (t._w0 != null ? t._w0 : t.w) / (sp.rimRatio || 0.8);
     const px = sp.pixels || [img.naturalWidth, img.naturalHeight];
     const h = w * (px[1] / px[0]);
     const ra = sp.rimAnchor || [0.5, 0.2];
@@ -2279,9 +2411,135 @@
     return g;
   }
   let rimFlashT = 0;
+  // Draw a sprite by its bottom-centre at a given width
+  function drawSpriteBC(id, cx, bottom, w, flip) {
+    const img = Art.get(id);
+    if (!img) return null;
+    const h = w * (img.naturalHeight / img.naturalWidth);
+    ctx.save();
+    ctx.translate(cx, bottom);
+    if (flip) ctx.scale(-1, 1);
+    ctx.drawImage(img, -w / 2, -h, w, h);
+    ctx.restore();
+    return { x: cx - w / 2, y: bottom - h, w, h };
+  }
+  // Art pack v3 targets that are people, vehicles, rows of bowls etc.
+  function drawTargetArtV3(t, x, state) {
+    const won = state === 'win';
+    if (t.type === 'momlap' && momUnderTarget()) drawMom(true);
+    if (t.type === 'friend') {
+      // body sits right of centre in the 300px sprite; the hit box covers the body
+      drawShadow(x, GROUND_Y + 2, 40, 8, 0.22);
+      drawSpriteBC(won ? 'npc/friend-wet' : 'npc/friend-splash', x - 15, GROUND_Y + 4, 150, false);
+      return true;
+    }
+    if (t.type === 'bdayFriend') {
+      // face (hit box) = head of the sprite at (180,110) of 360x300
+      const w = 198, h = 165, cy = t.y + t.h / 2;
+      const top = cy - 110 / 300 * h;
+      drawSpriteBC(won ? 'npc/bday-friend-cake' : 'npc/bday-friend', x, top + h, w, false);
+      return true;
+    }
+    if (t.carrier) {
+      const c = t.carrier;
+      const cx = x + c.dx;
+      const bob = t.type === 'boatbasket' ? Math.sin(time * 2.4) * 2 : 0;
+      if (t.type === 'boatbasket') {
+        // wake ripples on the water
+        ctx.save(); ctx.strokeStyle = 'rgba(255,255,255,0.55)'; ctx.lineWidth = 3;
+        for (let i = 0; i < 3; i++) { const k = (time * 0.8 + i / 3) % 1; ctx.globalAlpha = 1 - k; ctx.beginPath(); ctx.ellipse(cx, c.bottom - 6, c.w * (0.42 + k * 0.25), 7 + k * 6, 0, 0, Math.PI * 2); ctx.stroke(); }
+        ctx.restore();
+      } else drawShadow(cx, GROUND_Y + 2, c.w * 0.45, 9, 0.26);
+      const r = drawSpriteBC(won && c.win ? c.win : c.id, cx, c.bottom + bob, c.w, targetDir < 0 && t.type !== 'boatbasket' ? false : false);
+      if (r && c.wheels) {
+        const sc = c.w / 600;
+        const spin = (targetX * 0.04) % (Math.PI * 2);
+        for (const [wx, wy] of c.wheels) {
+          const wimg = Art.get(Math.floor(time * 8) % 2 ? 'npc/car-wheel2' : 'npc/car-wheel1');
+          if (!wimg) continue;
+          ctx.save(); ctx.translate(r.x + wx * sc, r.y + wy * sc); ctx.rotate(spin);
+          ctx.drawImage(wimg, -24, -24, 48, 48); ctx.restore();
+        }
+      }
+      return true;
+    }
+    if (t.slots) {
+      const filled = t.filled || [];
+      t.slots.forEach((sx, i) => {
+        const st = filled.includes(i) ? 'win' : sx === x ? state : 'idle';
+        const g = goalPlacement(t, sx, st === 'win' ? 'win' : st);
+        if (g) ctx.drawImage(g.img, g.x, g.y, g.w, g.h);
+        if (sx === x && phase !== 'ended') {
+          ctx.save(); ctx.fillStyle = '#facc15'; ctx.strokeStyle = '#1b1d24'; ctx.lineWidth = 2;
+          const by = g ? g.y - 16 + Math.sin(time * 5) * 3 : t.y - 30;
+          ctx.beginPath(); ctx.moveTo(sx - 8, by - 10); ctx.lineTo(sx + 8, by - 10); ctx.lineTo(sx, by); ctx.closePath(); ctx.fill(); ctx.stroke();
+          ctx.restore();
+        }
+      });
+      return true;
+    }
+    if (t.type === 'lift') {
+      const id = won ? 'goals/lift-win' : state === 'rim' ? 'goals/lift-rim' : `goals/lift-${liftFrame}`;
+      const img = Art.get(id) || Art.get('goals/lift-idle');
+      const sp = Art.sprite('goals/lift-idle');
+      if (!img || !sp) return false;
+      const g = placeGoalSprite(t, x, img, sp);
+      ctx.drawImage(img, g.x, g.y, g.w, g.h);
+      // little light above the door
+      ctx.save(); ctx.fillStyle = liftFrame === 'open' ? '#4ade80' : liftFrame === 'half' ? '#facc15' : '#ef4444';
+      ctx.strokeStyle = '#1b1d24'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, g.y - 8, 6, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); ctx.restore();
+      return true;
+    }
+    if (t.singer) {
+      const g = goalPlacement(t, x, state);
+      if (!g) return false;
+      const sing = Math.sin(time * 6);
+      drawSpriteBC(won ? 'npc/molam-singer-happy' : 'npc/molam-singer', x + 10, g.rimY + 6 + Math.abs(sing) * -3, 124, sing > 0.8);
+      ctx.drawImage(g.img, g.x, g.y, g.w, g.h);
+      return true;
+    }
+    if (t.type === 'stallgap') {
+      const g = goalPlacement(t, x, state);
+      if (!g) return false;
+      // a hand waves up from behind the door, begging for tissue
+      const wave = Math.sin(time * 5) * 0.18;
+      ctx.save(); ctx.translate(x + 8, g.rimY + 40); ctx.rotate(wave);
+      const hand = Art.get(won ? 'npc/stall-hand-happy' : 'npc/stall-hand');
+      if (hand) ctx.drawImage(hand, -40, -64, 80, 64);
+      ctx.restore();
+      ctx.drawImage(g.img, g.x, g.y, g.w, g.h);
+      return true;
+    }
+    if (t.ghost) {
+      const gx = ghostSide ? t.x : t.ghost.x;
+      const gi = Art.get('goals2/urinal-ghost'), gs = Art.sprite('goals2/urinal-ghost');
+      if (gi && gs) {
+        const g = placeGoalSprite(t, gx + Math.sin(time * 3) * 4, gi, gs);
+        ctx.save(); ctx.globalAlpha = 0.55 + Math.sin(time * 4) * 0.15; ctx.drawImage(gi, g.x, g.y, g.w, g.h); ctx.restore();
+      }
+      return false; // the real urinal is drawn by the normal path
+    }
+    return false;
+  }
+  function targetBox() {
+    const t = level.target;
+    const top = t.y - 140;
+    if (t.slots) return { fixed: true, x0: t.slots[0] - 80, w: t.slots[t.slots.length - 1] - t.slots[0] + 160, top };
+    if (t.ghost) return { fixed: true, x0: Math.min(t.x, t.ghost.x) - 130, w: Math.abs(t.ghost.x - t.x) + 260, top };
+    if (t.carrier) return { off: -200, w: 400, top: t.y - 160 };
+    if (t.singer) return { off: -170, w: 340, top: t.y - 230 };
+    if (t.type === 'bdayFriend') return { off: -120, w: 240, top: t.y - 60 };
+    if (t.type === 'lift') return { off: -130, w: 260, top: t.y - 175 };
+    if (t.type === 'momlap') return { off: -170, w: 340, top: t.y - 140 };
+    const base = Art.GOALS[t.type], sp = base && Art.sprite(`${base}-idle`);
+    const half = sp ? Math.max(120, Math.ceil(((t._w0 || t.w) / (sp.rimRatio || 0.8)) / 2 + 14)) : 120;
+    return { off: -half, w: half * 2, top };
+  }
+
   function drawTargetArt(t, x, y, elevated) {
     if (!Art.enabled()) return false;
     const state = phase === 'ended' && playerEmotion === 'win' ? 'win' : rimFlashT > 0 ? 'rim' : 'idle';
+    if (drawTargetArtV3(t, x, state)) return true;
     const g = goalPlacement(t, x, state);
     if (!g) return false;
     // contact shadow
@@ -2929,6 +3187,12 @@
     return -Math.min(110, (heroRunT - 0.35) * 260);
   }
   function heroPose() {
+    if (level.drunk && Art.get('hero/drunk-idle')) {
+      if (phase === 'ended') return playerEmotion === 'win' ? 'drunk-win' : 'drunk-fall';
+      if (phase === 'scold') return 'drunk-fall';
+      if (hiccupKick > 0) return 'drunk-hiccup';
+      return phase === 'streaming' ? 'drunk-pee' : 'drunk-idle';
+    }
     if (level.mode === 'stream' && phase !== 'ended' && Art.get('hero/pee')) return 'pee';
     const strip = stripPose();
     if (strip && Art.get('hero/' + strip)) return strip;
@@ -2972,6 +3236,8 @@
       else if (shockPoseT > 0 || (phase === 'ended' && playerEmotion !== 'win')) sx = 1 + Math.sin(time * 40) * 0.012;
     }
     if (pose === 'pee') sy = 1 + Math.sin(time * 2.2) * 0.008;
+    const drunk = pose.startsWith('drunk');
+    if (drunk && pose !== 'drunk-fall') rot = Math.sin(time * 1.6) * 0.04 + (pose === 'drunk-hiccup' ? -0.05 : 0);
     ctx.save();
     ctx.translate(px, py + hop);
     if (runFlip) ctx.scale(-1, 1);
@@ -2979,7 +3245,7 @@
     ctx.scale(sx, sy);
     ctx.drawImage(img, -w / 2, -h, w, h);
     // Pee stream leaves the shorts (cartoon, nothing explicit) — only for the front-facing fallback pose
-    if (pose !== 'pee' && level.mode === 'stream' && phase === 'streaming') {
+    if (pose !== 'pee' && !drunk && level.mode === 'stream' && phase === 'streaming') {
       const hand = getHandPos();
       ctx.strokeStyle = '#facc15'; ctx.lineWidth = 6; ctx.lineCap = 'round';
       ctx.beginPath(); ctx.moveTo(4, -46); ctx.quadraticCurveTo(16, -60, hand.x + 6 - px, hand.y - py); ctx.stroke();
@@ -2994,9 +3260,23 @@
     // pull pose: the head pops out of the shirt collar a little later
     const pullDy = pose === 'strip-pull' ? Math.max(0, 0.45 - (undress ? undress.t : 1)) * 30 : 0;
     ctx.translate(-w / 2 + nk[0] * w, -h + nk[1] * h - 24 + pullDy);
-    ctx.rotate(pose === 'aim' ? -0.08 : pose === 'hit' ? -0.5 : pose === 'throw' ? 0.12 : pose === 'pee' ? -0.12 + Math.sin(time * 1.3) * 0.04 : Math.sin(time * 1.7) * 0.03);
-    CharacterStudio.drawHead(ctx, 'player', 30, emo);
+    ctx.rotate(pose === 'aim' ? -0.08 : pose === 'hit' ? -0.5 : pose === 'throw' ? 0.12 : pose === 'pee' ? -0.12 + Math.sin(time * 1.3) * 0.04
+      : pose === 'drunk-fall' ? -0.4 : drunk ? Math.sin(time * 1.9) * 0.1 : Math.sin(time * 1.7) * 0.03);
+    const pcfg = CharacterStudio.get('player');
+    const drunkFace = drunk && !(pcfg.mode === 'photo' && pcfg.dataUrl) && Art.get(pose === 'drunk-hiccup' ? 'faces/player-drunk-hiccup' : 'faces/player-drunk');
+    if (drunk && drunkFace && pose !== 'drunk-win') {
+      const fw = 64, fh = fw * (drunkFace.naturalHeight / drunkFace.naturalWidth);
+      ctx.drawImage(drunkFace, -fw / 2, -fh + 30, fw, fh);
+    } else CharacterStudio.drawHead(ctx, 'player', 30, emo);
+    if (drunk) {
+      const st = Art.get('fx/dizzy-stars');
+      if (st) { ctx.save(); ctx.rotate(Math.sin(time * 3) * 0.3); ctx.drawImage(st, -36, -64, 72, 36); ctx.restore(); }
+    }
     ctx.restore();
+    if (pose === 'drunk-hiccup') {
+      const hic = Art.get('fx/hic');
+      if (hic) { ctx.save(); ctx.globalAlpha = Math.min(1, hiccupKick * 3); ctx.drawImage(hic, 10, -h - 30 - (0.55 - hiccupKick) * 40, 60, 40); ctx.restore(); }
+    }
     ctx.restore();
     if (undress) drawUndressGarmentArt(px, py);
     // Name tag pill
@@ -3042,8 +3322,40 @@
     ctx.restore();
     return true;
   }
+  // Fixed watchers of art pack v3: teacher at the board, presenter, mom on the bench
+  function drawWatcherArt() {
+    const k = level.mom.kind, st = momState.state;
+    const caught = momState.caught || phase === 'scold' || (phase === 'ended' && momState.caught);
+    const won = phase === 'ended' && playerEmotion === 'win';
+    drawShadow(0, 2, 44, 10, 0.24);
+    if (k === 'teacher') {
+      const body = caught ? 'npc/teacher-angry' : st === 'hidden' ? 'npc/teacher-write' : 'npc/teacher-turn';
+      const face = caught ? 'adults/teacher-face-furious' : st === 'hidden' ? 'adults/teacher-face' : 'adults/teacher-face-suspicious';
+      ctx.save();
+      if (st === 'hidden' && !caught) ctx.translate(Math.sin(time * 9) * 1.5, 0);
+      const ok = drawBodyFace(body, face, 150, { faceW: 54 });
+      ctx.restore();
+      return ok;
+    }
+    if (k === 'presenter') {
+      const body = st === 'hidden' && !caught ? 'npc/presenter' : 'npc/presenter-look';
+      const img = Art.get(body);
+      if (!img) return false;
+      const H = 150, w = H * (img.naturalWidth / img.naturalHeight);
+      return drawBodyWithHead(body, w, 'boss', 27, caught ? 'angry' : st === 'hidden' ? 'normal' : 'watch', { chin: 0.75 });
+    }
+    if (k === 'momsit') {
+      const body = won ? 'mom/sit-happy' : st === 'hidden' ? 'mom/sit' : 'mom/sit-surprised';
+      const img = Art.get(body);
+      if (!img) return false;
+      const H = 150, w = H * (img.naturalWidth / img.naturalHeight);
+      return drawBodyWithHead(body, w, 'mom', 27, won ? 'win' : st === 'hidden' ? 'normal' : 'watch', { chin: 0.75 });
+    }
+    return false;
+  }
   function drawMomArt(stepBob) {
     if (!Art.enabled()) return false;
+    if (level.mom.fixedX) return drawWatcherArt();
     if (isJanitor()) return drawJanitorArt(stepBob);
     const st = momState.state;
     let body = 'mom/walk', emo = 'normal', flip = false, rot = 0;
@@ -3068,11 +3380,48 @@
     return ok;
   }
 
+  // Headless body + a separate art face placed on the body's neck (origin = feet centre)
+  function drawBodyFace(bodyId, faceId, H, opts = {}) {
+    const img = Art.get(bodyId), fimg = Art.get(faceId);
+    if (!img || !fimg) return false;
+    const w = H * (img.naturalWidth / img.naturalHeight);
+    ctx.save();
+    if (opts.rot) ctx.rotate(opts.rot);
+    if (opts.flip) ctx.scale(-1, 1);
+    ctx.drawImage(img, -w / 2, -H, w, H);
+    const nk = Art.neck(bodyId) || [0.5, 0];
+    const fw = opts.faceW || 56, fh = fw * (fimg.naturalHeight / fimg.naturalWidth);
+    ctx.translate(-w / 2 + nk[0] * w, -H + nk[1] * H + (opts.chinDy != null ? opts.chinDy : 8));
+    if (opts.headRot) ctx.rotate(opts.headRot);
+    if (opts.flip) ctx.scale(-1, 1);
+    ctx.drawImage(fimg, -fw / 2, -fh, fw, fh);
+    ctx.restore();
+    return true;
+  }
+
   function drawSleeperArt() {
     const sl = level.sleeper;
     if (!Art.enabled() || !sl) return false;
     const kind = sl.kind || 'dad';
     const breathe = Math.sin(time * 2.2);
+    if (kind === 'librarian') {
+      const cx = sl.x + sl.w / 2;
+      drawShadow(cx, GROUND_Y + 2, 70, 10, 0.24);
+      ctx.save();
+      ctx.translate(cx, GROUND_Y + 2);
+      if (sleeperAwake) ctx.translate(Math.sin(time * 40) * 2, 0); else ctx.scale(1, 1 + breathe * 0.012);
+      const ok = drawBodyFace(sleeperAwake ? 'npc/librarian-wake' : 'npc/librarian-sleep',
+        sleeperAwake ? 'adults/librarian-face-shock' : 'adults/librarian-face', 122,
+        sleeperAwake ? { faceW: 50 } : { faceW: 50, headRot: -0.35, chinDy: 14 });
+      ctx.restore();
+      if (ok && !sleeperAwake) {
+        ctx.save(); ctx.fillStyle = '#1b1d24'; ctx.font = '800 18px Kanit, sans-serif';
+        const zz = (time * 0.8) % 1;
+        ctx.globalAlpha = 1 - zz; ctx.fillText('z', cx + 30 + zz * 20, GROUND_Y - 130 - zz * 40);
+        ctx.restore();
+      }
+      return ok;
+    }
     if (kind === 'dad') {
       const body = sleeperAwake ? 'npc/wake' : 'npc/sleep';
       const img = Art.get(body);
@@ -3196,6 +3545,37 @@
     const x = walkerState.x;
     drawShadow(x, GROUND_Y + 2, wk.w * 0.45, 10, 0.25);
     const angry = walkerHitToast > 0;
+    // Art pack v3 walkers: office workers, monkey, grandma (2 walk frames, art faces right)
+    if (wk.art && Art.enabled()) {
+      const hit = walkerGrab > 0;
+      let id = wk.art[Math.floor(time * 6) % wk.art.length];
+      if (hit && wk.grab) id = wk.grab;
+      const img = Art.get(id);
+      if (img) {
+        const H = wk.h + (wk.kind === 'monkey' ? 25 : 10), w = H * (img.naturalWidth / img.naturalHeight);
+        ctx.save();
+        ctx.translate(x + (hit ? Math.sin(time * 50) * 2 : 0), GROUND_Y + 4 - (hit ? 0 : Math.abs(Math.sin(time * 9)) * 2));
+        const faceRight = wk.kind !== 'monkey';
+        if ((walkerState.dir < 0) === faceRight) ctx.scale(-1, 1);
+        if (wk.kind === 'grandma') {
+          const body = hit && wk.hitArt ? wk.hitArt : id;
+          drawBodyFace(body, hit ? 'adults/grandma-face-shock' : 'adults/grandma-face', H, { faceW: 50 });
+        } else if (wk.kind === 'office') {
+          drawBodyFace(id, id.includes('office2') ? 'adults/seller1' : 'adults/boss2', H, { faceW: 50, chinDy: 10 });
+        } else {
+          ctx.drawImage(img, -w / 2, -H, w, H);
+        }
+        ctx.restore();
+        ctx.save();
+        ctx.fillStyle = 'rgba(254,226,226,0.95)';
+        ctx.strokeStyle = '#b91c1c'; ctx.lineWidth = 2.5;
+        ctx.beginPath(); ctx.roundRect(x - 62, wk.y - 30, 124, 24, 999); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#b91c1c'; ctx.font = '800 13px Kanit, sans-serif'; ctx.textAlign = 'center';
+        ctx.fillText(wk.kind === 'monkey' ? '🐒 ระวังลิงแย่ง' : `🚫 ห้ามโดน${wk.name}`, x, wk.y - 13);
+        ctx.restore();
+        return;
+      }
+    }
     const bodyId = angry ? 'npc/buffalo-angry' : (Math.floor(time * 4) % 2 ? 'npc/buffalo-walk2' : 'npc/buffalo-walk1');
     const bimg = Art.enabled() && wk.icon === '🐃' ? Art.get(bodyId) : null;
     if (bimg) {
@@ -3367,8 +3747,10 @@
     }
   }
 
-  function drawMom() {
-    if (!level.mom || momState.state === 'hidden') return;
+  const momUnderTarget = () => level.mom && level.mom.kind === 'momsit';
+  function drawMom(fromTarget) {
+    if (!level.mom || (momState.state === 'hidden' && !level.mom.fixedX)) return;
+    if (momUnderTarget() && !fromTarget) return; // mom on the bench is drawn with her lap target
     const stepBob = momState.state === 'warning' || momState.state === 'leaving' ? Math.abs(Math.sin(time * 12)) * 5 : 0;
     ctx.save();
     ctx.translate(momState.x, GROUND_Y);
@@ -3557,6 +3939,37 @@
       ctx.restore();
     }
     drawGoalFront();
+    if (!(PX && PX.app)) drawV3OverlayCanvas();
+  }
+  // What the v3 overlays show this frame (shared by Pixi and Canvas2D)
+  function v3OverlayState() {
+    const o = { tunnel: 0, turb: 0, belt: null };
+    if (level.tunnel) o.tunnel = tunnelDark;
+    if (level.turbulence) {
+      o.belt = turbState === 'calm' ? 'fx/seatbelt-off' : 'fx/seatbelt-on';
+      o.turb = turbState === 'shake' ? 1 : 0;
+    }
+    return o;
+  }
+  function drawV3OverlayCanvas() {
+    const o = v3OverlayState();
+    if (o.tunnel > 0.02) { const im = Art.get('fx/tunnel-dark'); ctx.save(); ctx.globalAlpha = o.tunnel; if (im) ctx.drawImage(im, 0, 0, WORLD_W, WORLD_H); else { ctx.fillStyle = '#05060a'; ctx.fillRect(0, 0, WORLD_W, WORLD_H); } ctx.restore(); }
+    if (o.turb) { const im = Art.get('fx/turbulence-lines'); if (im) { ctx.save(); ctx.globalAlpha = 0.8; ctx.drawImage(im, level.playerX - 60, playerBaseY() - 200, 150, 150); ctx.drawImage(im, targetX - 90, level.target.y - 160, 150, 150); ctx.restore(); } }
+    if (o.belt) { const im = Art.get(o.belt); if (im) { ctx.save(); if (turbState === 'warn' && Math.floor(time * 6) % 2) ctx.globalAlpha = 0.5; ctx.drawImage(im, WORLD_W / 2 - 66, 70, 132, 54); ctx.restore(); } }
+  }
+  function updateV3OverlayPixi() {
+    if (!PX.v3) return;
+    const o = v3OverlayState();
+    const set = (sp, id, x, y, w, h, a) => {
+      const tx = id && artTex(id);
+      if (!tx || a <= 0.02) { sp.visible = false; return; }
+      sp.texture = tx; sp.visible = true; sp.alpha = a;
+      sp.position.set(x, y); sp.scale.set(w / tx.width, h / tx.height);
+    };
+    if (o.tunnel > 0.02 && !artTex('fx/tunnel-dark')) { /* no art: skip */ }
+    set(PX.v3.tunnel, 'fx/tunnel-dark', 0, 0, WORLD_W, WORLD_H, o.tunnel);
+    set(PX.v3.turb, 'fx/turbulence-lines', targetX - 90, level.target.y - 160, 150, 150, o.turb ? 0.85 + Math.sin(time * 30) * 0.1 : 0);
+    set(PX.v3.belt, o.belt, WORLD_W / 2 - 66, 70, 132, 54, o.belt ? (turbState === 'warn' && Math.floor(time * 6) % 2 ? 0.5 : 1) : 0);
   }
 
   // A drop that is already below the target's front lip is hidden (it sank into the bowl)
@@ -3736,6 +4149,11 @@
     PX.shadowG = new PIXI.Graphics(); PX.world.addChild(PX.shadowG);
     L('projLayer');
     L('fxLayer');
+    // art pack v3 overlays: tunnel darkness, turbulence lines, seatbelt sign
+    PX.v3 = {};
+    for (const k of ['tunnel', 'turb', 'belt']) {
+      const sp = new PIXI.Sprite(PIXI.Texture.EMPTY); sp.visible = false; PX.world.addChild(sp); PX.v3[k] = sp;
+    }
     L('popLayer');
     L('uiLayer');
 
@@ -3958,8 +4376,10 @@
     // 6) Dynamic actors
     const mk = (key, w, h, layer, res = 2) => { const d = makeDyn(w, h, res); PX[layer].addChild(d.sp); PX.dyn[key] = d; return d; };
     const t = level.target;
-    PX.targetH = (GROUND_Y + 44) - (t.y - 140);
-    mk('target', 240, PX.targetH, 'targetLayer');
+    if (t._w0 == null) t._w0 = t.w;
+    PX.tbox = targetBox();
+    PX.targetH = (GROUND_Y + 44) - PX.tbox.top;
+    mk('target', PX.tbox.w, PX.targetH, 'targetLayer');
     if (level.sleeper) mk('sleeper', level.sleeper.w + 160, 340, 'sleeperLayer');
     if (level.fan) mk('fan', level.fan.range * 2 + 40, (GROUND_Y + 30) - (level.fan.y - 68 - level.fan.range - 20), 'fanLayer', level.fan.style === 'smoke' ? 0.8 : 1.25);
     if (level.cat) mk('cat', 200, level.cat.jumpHeight + 210, 'actorLayer');
@@ -4207,14 +4627,16 @@
     {
       const t = level.target;
       const d = PX.dyn.target;
-      bakeDyn(d, targetX - 120, t.y - 140, () => drawTarget());
+      const tb = PX.tbox;
+      const ox = tb.fixed ? tb.x0 : targetX + tb.off;
+      bakeDyn(d, ox, tb.top, () => drawTarget());
       PX.targetPunch = Math.max(0, PX.targetPunch - dt * 2.5);
-      const p = PX.targetPunch;
+      const p = tb.fixed || t.carrier ? 0 : PX.targetPunch;
       const sq = 1 + Math.sin(p * Math.PI * 3) * 0.12 * p;
       // squash around the base of the target
       const baseY = t.y + 38;
       d.sp.scale.set((1 / d.res) * (2 - sq), (1 / d.res) * sq);
-      d.sp.position.set(targetX - 120 * (2 - sq), baseY - (baseY - (t.y - 140)) * sq);
+      d.sp.position.set(targetX - (targetX - ox) * (2 - sq), baseY - (baseY - tb.top) * sq);
       if (phase === 'ended' && playerEmotion === 'win') {
         if (!d.glow && PIXI.filters && PIXI.filters.GlowFilter) {
           d.glow = new PIXI.filters.GlowFilter({ distance: 14, outerStrength: 2.2, color: 0xfde047, quality: 0.2 });
@@ -4268,7 +4690,7 @@
     }
     if (PX.dyn.bird) bakeDyn(PX.dyn.bird, birdState.x - 85, birdState.y - 75, () => drawBird());
     if (PX.dyn.mom) {
-      PX.dyn.mom.sp.visible = momState.state !== 'hidden';
+      PX.dyn.mom.sp.visible = (momState.state !== 'hidden' || !!level.mom.fixedX) && !momUnderTarget();
       if (PX.dyn.mom.sp.visible) bakeDyn(PX.dyn.mom, momState.x - 120, GROUND_Y - 225, () => drawMom());
     }
     // Slipper & poop
@@ -4375,6 +4797,7 @@
       PX.flash.a *= Math.pow(0.02, rawDt);
     }
 
+    updateV3OverlayPixi();
     PX.app.renderer.render(PX.app.stage);
   }
 
@@ -4782,6 +5205,25 @@
     'pee-4': [84.7, 11.9],
     'pee-5': [50.0, 40.6],
   };
+  // Map page 2 (map-v3): pins from the art manifest, groups -> worlds
+  (function addMapPage2Nodes() {
+    const mp = window.ART_MANIFEST && window.ART_MANIFEST.mapPage2;
+    if (!mp || !mp.suggestedPins) return;
+    const groupWorld = { office: 5, travel: 6, chaos: 7, pee2: 8 };
+    for (const pin of mp.suggestedPins) {
+      const w = groupWorld[pin.group];
+      const lvls = LEVELS.filter(l => l.world === w);
+      const lv = lvls[pin.level - 1];
+      if (lv) MAP_NODES[lv.id] = [pin.anchor[0] * 100, pin.anchor[1] * 100];
+    }
+  })();
+  const MAP_PAGES = [
+    { img: 'assets/Art/web/map-v2.jpg', worlds: [1, 2, 3, 4] },
+    { img: 'assets/Art/web/map-v3.jpg', worlds: [5, 6, 7, 8] },
+  ];
+  const PIN_COLORS = { 1: 'yellow', 2: 'sky-blue', 3: 'pink-red', 4: 'lime-green', 5: 'orange', 6: 'purple', 7: 'teal', 8: 'lime-green' };
+  let mapPage = 0;
+  const pageOfLevel = (i) => (LEVELS[i] && LEVELS[i].world >= 5 ? 1 : 0);
   let mapSelected = -1;
   function renderMapInfo(i) {
     const info = document.getElementById('mapInfo');
@@ -4809,14 +5251,23 @@
       loadLevel(i, false);
     };
   }
-  function openLevelsModal() {
-    SoundFX.click();
+  function openLevelsModal(page) {
+    if (typeof page !== 'number') { SoundFX.click(); page = pageOfLevel(currentLevelIdx); }
+    mapPage = Math.max(0, Math.min(MAP_PAGES.length - 1, page));
+    const pg = MAP_PAGES[mapPage];
+    const mimg = levelsModal.querySelector('.map-img');
+    if (mimg && !mimg.src.endsWith(pg.img)) mimg.src = pg.img;
+    const prev = document.getElementById('btnMapPrev'), next = document.getElementById('btnMapNext');
+    if (prev) prev.classList.toggle('hidden', mapPage === 0);
+    if (next) next.classList.toggle('hidden', mapPage === MAP_PAGES.length - 1);
     resultModal.classList.add('hidden');
     levelsGrid.innerHTML = '';
     let totalStars = 0;
+    const nodeOf = {};
     LEVELS.forEach((lv, i) => {
       const stars = progress[lv.id] || 0;
       totalStars += stars;
+      if (!pg.worlds.includes(lv.world)) return;
       const open = isUnlocked(i);
       const pos = MAP_NODES[lv.id] || [5 + i * 5, 90];
       const node = document.createElement('button');
@@ -4824,7 +5275,8 @@
       node.style.left = pos[0] + '%';
       node.style.top = pos[1] + '%';
       node.setAttribute('aria-label', `ด่าน ${i + 1}: ${lv.title}`);
-      const pin = !open ? 'grey' : { 1: 'yellow', 2: 'sky-blue', 3: 'pink-red', 4: 'lime-green' }[lv.world] || 'yellow';
+      const pin = !open ? 'grey' : PIN_COLORS[lv.world] || 'yellow';
+      nodeOf[i] = node;
       node.style.backgroundImage = `url(assets/Art/web/pin-${pin}.png)`;
       node.innerHTML = open
         ? `<span class="node-num">${i + 1}</span><span class="node-stars">${starsHtml(stars)}</span>`
@@ -4838,16 +5290,25 @@
       };
       levelsGrid.appendChild(node);
     });
-    mapSelected = currentLevelIdx;
-    const cur = levelsGrid.children[currentLevelIdx];
-    if (cur) cur.classList.add('selected');
-    renderMapInfo(currentLevelIdx);
+    // select the current level, or the first open level on this page
+    let sel = pageOfLevel(currentLevelIdx) === mapPage ? currentLevelIdx : -1;
+    if (sel < 0) {
+      const onPage = Object.keys(nodeOf).map(Number);
+      sel = onPage.filter(i => isUnlocked(i)).pop();
+      if (sel == null) sel = onPage[0];
+    }
+    mapSelected = sel;
+    if (nodeOf[sel]) nodeOf[sel].classList.add('selected');
+    renderMapInfo(sel);
     const h2 = levelsModal.querySelector('h2');
     if (h2) h2.innerHTML = `เลือกด่าน <span class="map-total">${STAR_IMG} ${totalStars}/${LEVELS.length * 3}</span>`;
     levelsModal.classList.remove('hidden');
   }
 
   document.getElementById('btnLevels').addEventListener('click', openLevelsModal);
+  { const p = document.getElementById('btnMapPrev'), n = document.getElementById('btnMapNext');
+    if (p) p.addEventListener('click', () => { SoundFX.click(); openLevelsModal(mapPage - 1); });
+    if (n) n.addEventListener('click', () => { SoundFX.click(); openLevelsModal(mapPage + 1); }); }
   document.getElementById('btnHome').addEventListener('click', openLevelsModal);
 
   document.querySelectorAll('[data-close]').forEach(btn => {
@@ -4903,7 +5364,27 @@
   }
 
   if (/[?&]debug=1/.test(location.search)) {
-    window.__zy = { win: () => triggerWin(), fail: () => triggerFail('😵', 'พลาดเป้า!', 'ทดสอบหน้าแพ้'), mom: () => momState.state, phase: () => phase, item: () => curProjType(), seq: () => seqIdx, st: () => ({ hits: streamHits, mess: messCount, wx: walkerState && Math.round(walkerState.x), wind: Math.round(currentWindX), e: Math.round(energyLeft), time: +time.toFixed(2) }) };
+    window.__zy = { turb: () => turbState, peeAim: () => {
+      // test helper: best slider aim whose drop, launched now, lands in the bowl (wind / sway / drunk known)
+      const t = level.target, hand = getHandPos(), pT = PROJECTILE_TYPES[curProjType()];
+      let best = null;
+      for (let a = 5; a <= 85; a++) for (let pw = 20; pw <= 100; pw += 2) {
+        const r = ((a + drunkAngleOffset()) * Math.PI) / 180, sp = (pw / 100) * pT.maxSpeed;
+        let x = hand.x + 6, y = hand.y, vx = Math.cos(r) * sp * 0.92, vy = -Math.sin(r) * sp * 0.92, tt = time, tx = targetX, td = targetDir;
+        const mv = t.moving;
+        for (let k = 0; k < 240; k++) {
+          tt += 1 / 60;
+          if (mv) { tx += td * mv.speed * 65 / 60; if (tx > mv.maxX) { tx = mv.maxX; td = -1; } if (tx < mv.minX) { tx = mv.minX; td = 1; } }
+          const wx = level.wind ? (level.wind.base || 0) + (level.wind.gust ? Math.sin(tt * (level.wind.freq || 1)) * level.wind.gust : 0) : 0;
+          vx += wx * 0.7 / 60; vy += 920 / 60; x += vx / 60; y += vy / 60;
+          if (x > tx - t.w / 2 + 8 && x < tx + t.w / 2 - 8 && y > t.y - 14 && y < t.y + 42) {
+            const d = Math.abs(x - tx); if (!best || d < best[2]) best = [a, pw, d]; break;
+          }
+          if (y > GROUND_Y || x > WORLD_W) break;
+        }
+      }
+      return best;
+    }, drunk: () => drunkAngleOffset(), load: (i) => { playingStarted = true; titleOverlay.classList.add('hidden'); levelsModal.classList.add('hidden'); loadLevel(i, false); }, target: () => ({ x: targetX, w: level.target.w, frame: liftFrame, tLoad: levelLoadTime, t: time, filled: (level.target.filled || []).length }), win: () => triggerWin(), fail: () => triggerFail('😵', 'พลาดเป้า!', 'ทดสอบหน้าแพ้'), mom: () => momState.state, phase: () => phase, item: () => curProjType(), seq: () => seqIdx, st: () => ({ hits: streamHits, mess: messCount, wx: walkerState && Math.round(walkerState.x), wind: Math.round(currentWindX), e: Math.round(energyLeft), time: +time.toFixed(2) }) };
   }
 
   // Main loop

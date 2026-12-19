@@ -1286,3 +1286,12 @@ img.rotate-icon { width: 96px; height: 96px; object-fit: contain; }
 /* the canvas never sizes the stage (a stale canvas size can't push the layout after rotating) */
 .stage-wrap { min-height: 0; min-width: 0; }
 #gameCanvas { position: absolute; inset: 0; width: 100% !important; height: 100% !important; }
+
+/* map pages (art pack v3) */
+.map-arrow { position: absolute; bottom: 8px; transform: none; width: 52px; height: 52px; padding: 0; border: 0; background: none; cursor: pointer; z-index: 5; filter: drop-shadow(0 3px 0 rgba(27, 29, 36, 0.35)); }
+.map-arrow img { width: 100%; height: 100%; display: block; }
+.map-arrow.prev { left: 6px; }
+.map-arrow.next { right: 6px; }
+.map-arrow.hidden { display: none; }
+.map-arrow:active { transform: scale(0.92); }
+@media (max-height: 520px) { .map-arrow { width: 40px; height: 40px; } }

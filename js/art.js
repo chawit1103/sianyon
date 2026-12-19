@@ -19,18 +19,37 @@ const Art = (() => {
     bathroom: 'bath', market: 'market', office: 'office', mookata: 'grill',
     restroom: 'restroom', field: 'field', cliff: 'cliff', bus: 'bus',
   };
+  // art pack v3 scenes use the same name in levels.js and in assets/Art/scenes
+  for (const n of ['home-night', 'pub-restroom', 'street-night', 'train', 'plane', 'classroom', 'meeting', 'canteen',
+    'library', 'lift-lobby', 'beach', 'temple', 'songkran', 'floating-market', 'molam', 'toilet-stalls', 'birthday',
+    'carwash', 'rooftop', 'mothers-day']) SCENES[n] = n;
   const ITEMS = {
     shirt: 'items/shirt', sock: 'items/sock', broom: 'items/broom', paper: 'items/paper', plush: 'items/bear',
     banana: 'items/banana', egg: 'items/egg', towel: 'items/towel', coin: 'items/coin', pork: 'items/pork',
     pants: 'items/pants', undies: 'items/undies',
+    loveletter: 'items/loveletter', pen: 'items/pen', tray: 'items/tray', book: 'items/book', keycard: 'items/keycard',
+    coconut: 'items/coconut', satang: 'items/satang', waterballoon: 'items/waterballoon', banknote: 'items/banknote',
+    garland: 'items/garland', tissue: 'items/tissue', cake: 'items/cake', sponge: 'items/sponge',
+    wetshirt: 'items/wet-shirt', jasmine: 'items/jasmine-garland',
   };
   const GOALS = {
     basket: 'goals/basket', trashBin: 'goals/bin', broomBin: 'goals/bucket', toybox: 'goals/box',
     bowl: 'goals2/bowl', tray: 'goals2/tray', grill: 'goals2/grill', toilet: 'goals2/toilet', bucket: 'goals/bucket',
     urinal: 'goals2/urinal', bush: 'goals2/bush',
+    lamppost: 'goals2/lamppost', trainToilet: 'goals2/train-toilet', planeToilet: 'goals2/plane-toilet',
+    desk: 'goals/desk', penholder: 'goals/penholder', trayrack: 'goals/trayrack', bookcart: 'goals/bookcart',
+    lift: 'goals/lift', beachbin: 'goals/beachbin', almsbowl: 'goals/almsbowl', boatbasket: 'goals/boatbasket',
+    stage: 'goals/stage', stallgap: 'goals/stall-gap', roofbucket: 'goals/roofbucket', clothesline: 'goals/clothesline',
+    momlap: 'goals/mom-lap',
   };
   // Goals that have a separate front-lip image (drawn over things sinking into them)
-  const GOAL_FRONTS = { urinal: 'goals2/urinal-front', bush: 'goals2/bush-front', toilet: 'goals2/toilet-front' };
+  const GOAL_FRONTS = {
+    urinal: 'goals2/urinal-front', bush: 'goals2/bush-front', toilet: 'goals2/toilet-front',
+    lamppost: 'goals2/lamppost-front', trainToilet: 'goals2/train-toilet-front', planeToilet: 'goals2/plane-toilet-front',
+    desk: 'goals/desk-front', penholder: 'goals/penholder-front', trayrack: 'goals/trayrack-front', bookcart: 'goals/bookcart-front',
+    lift: 'goals/lift-front', beachbin: 'goals/beachbin-front', almsbowl: 'goals/almsbowl-front', stage: 'goals/stage-front',
+    stallgap: 'goals/stall-gap-front', clothesline: 'goals/clothesline-front', momlap: 'goals/mom-lap-front',
+  };
   // Rim line relative to the level's target.y: v1 goals sit 10 units above it, the v2 goals on it
   const GOAL_RIM_DY = { urinal: 0, bush: 0 };
   // UI icons for the projectile chip (replace the emoji where an icon exists)
@@ -132,6 +151,9 @@ const Art = (() => {
     for (const f of ['spark', 'dust1', 'dust2', 'dust3', 'dust4', 'dust5', 'splash', 'drop', 'smoke', 'leaf', 'scrap',
       'elastic', 'hand', 'token', 'slipper', 'fan', 'rotor', 'burst', 'wind']) ids.push('fx/' + f);
     ids.push('tint/spark', 'tint/confetti1', 'tint/confetti2', 'tint/confetti3', 'tint/confetti4');
+    // art pack v3: poses and frames whose ids are built at run time
+    for (const p of ['idle', 'pee', 'hiccup', 'win', 'fall']) ids.push('hero/drunk-' + p);
+    ids.push('goals/lift-open', 'goals/lift-half', 'goals/lift-closed', 'goals2/urinal-ghost', ...Object.values(UI_ITEMS));
     return ids;
   }
   function sceneIds(scene) {
