@@ -5003,9 +5003,17 @@
     return Math.max(90, Math.min(200, r.height * 0.36));
   }
   function updatePullAim() {
-    const dx = pull.sx - pull.cx; // launch direction = opposite of drag
-    const dy = pull.sy - pull.cy;
-    const dist = Math.hypot(dx, dy);
+    let dx = pull.sx - pull.cx; // launch direction = opposite of drag
+    let dy = pull.sy - pull.cy;
+    let dist = Math.hypot(dx, dy);
+    // Floating anchor: past full pull the start point follows the finger, so turning the aim
+    // back the other way responds at once instead of having to travel all the way back.
+    const maxP = maxPullPx();
+    if (dist > maxP) {
+      pull.sx = pull.cx + (dx / dist) * maxP;
+      pull.sy = pull.cy + (dy / dist) * maxP;
+      dx = pull.sx - pull.cx; dy = pull.sy - pull.cy; dist = maxP;
+    }
     pull.power = Math.min(1, dist / maxPullPx());
     if (dist < 14) { pull.valid = false; return; }
     let ang = (Math.atan2(-dy, dx) * 180) / Math.PI; // screen y is down
@@ -5060,13 +5068,17 @@
     pull.lastTick = 0;
     try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
     tutorialSeen = true;
-    if (level.mode === 'stream') startStream();
+    // stream levels: pressing alone does not pee — it starts once the player has pulled back to aim
   });
   canvas.addEventListener('pointermove', (e) => {
     if (!pull.active || e.pointerId !== pull.id) return;
-    pull.cx = e.clientX;
-    pull.cy = e.clientY;
+    // use every queued mouse/touch sample so fast drags do not skip and feel sticky
+    const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : null;
+    const last = evs && evs.length ? evs[evs.length - 1] : e;
+    pull.cx = last.clientX;
+    pull.cy = last.clientY;
     updatePullAim();
+    if (level.mode === 'stream' && pull.valid && phase === 'aim') startStream();
   });
   function endPull(cancelled) {
     if (!pull.active) return;
