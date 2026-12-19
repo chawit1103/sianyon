@@ -170,7 +170,19 @@
     viewOffsetX = (rect.width - WORLD_W * viewScale) / 2;
     viewOffsetY = (rect.height - WORLD_H * viewScale) / 2;
   }
-  window.addEventListener('resize', resizeCanvas);
+  // iPhone: after rotating, 'resize' can fire before the new layout exists, leaving the stage at the
+  // old (portrait) size. Watch the stage box itself and re-measure a few times after rotation.
+  let resizeQueued = false;
+  function queueResize() {
+    if (resizeQueued) return;
+    resizeQueued = true;
+    requestAnimationFrame(() => { resizeQueued = false; resizeCanvas(); });
+  }
+  window.addEventListener('resize', queueResize);
+  window.addEventListener('orientationchange', () => { for (const t of [50, 250, 600, 1200]) setTimeout(resizeCanvas, t); });
+  if (window.visualViewport) window.visualViewport.addEventListener('resize', queueResize);
+  if (window.ResizeObserver) new ResizeObserver(queueResize).observe(canvas.parentElement);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) setTimeout(resizeCanvas, 100); });
   resizeCanvas();
 
   function toWorld(clientX, clientY) {

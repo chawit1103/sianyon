@@ -1283,3 +1283,6 @@ img.rotate-icon { width: 96px; height: 96px; object-fit: contain; }
 @media (max-height: 300px) { .hud-left .exit-btn { width: 30px; height: 30px; min-width: 30px; min-height: 30px; } }
 /* iPhone notch / Dynamic Island when the game runs full screen from the Home Screen */
 #app { padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); box-sizing: border-box; background: #1b1d24; }
+/* the canvas never sizes the stage (a stale canvas size can't push the layout after rotating) */
+.stage-wrap { min-height: 0; min-width: 0; }
+#gameCanvas { position: absolute; inset: 0; width: 100% !important; height: 100% !important; }
