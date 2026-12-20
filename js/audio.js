@@ -524,6 +524,10 @@ const SoundFX = (() => {
       tone(650 + Math.random() * 250, 900, 0.05, 'sine', 0.03);
     },
     click() { tone(500, 600, 0.04, 'sine', 0.06); },
+    // ---- World 9 (city) ----
+    cameraFlash() { noise(0.08, 5000, 0.12, 0, 'highpass', null, 0.7); tone(1400, 900, 0.25, 'square', 0.05, 0.05); tone(880, 880, 0.12, 'square', 0.06, 0.3); tone(880, 880, 0.12, 'square', 0.06, 0.5); },
+    bark() { for (let i = 0; i < 2; i++) { tone(520, 260, 0.12, 'sawtooth', 0.12, i * 0.22); noise(0.1, 900, 0.06, i * 0.22, 'bandpass', null, 2); } },
+    clang() { tone(1250, 1180, 0.5, 'triangle', 0.12); tone(1870, 1800, 0.35, 'sine', 0.06); noise(0.05, 4000, 0.08); },
     // ---- World 8 (silent mission) ----
     fartTap() { noise(0.22, 1400, 0.03, 0, 'bandpass', null, 2, 700); },
     fartLoud(len = 0.2) {

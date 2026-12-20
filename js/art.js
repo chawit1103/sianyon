@@ -26,7 +26,9 @@ const Art = (() => {
     // art pack v4 (world 7 ghosts)
     'cemetery', 'abandoned-temple', 'haunted-field', 'canal-house', 'banana-grove',
     // art pack v5 (world 8 silent mission)
-    'condo-lift', 'boardroom', 'yoga-studio', 'cinema', 'van', 'wedding-hall']) SCENES[n] = n;
+    'condo-lift', 'boardroom', 'yoga-studio', 'cinema', 'van', 'wedding-hall',
+    // art pack v6 (world 9 city)
+    'gas-station-back', 'pub-alley', 'construction-site', 'highway-shoulder', 'marathon-station', 'concert-backstage']) SCENES[n] = n;
   // boss night: the canal house with its deeper, mistier sky (mid + floor layers stay the same)
   SCENES['canal-house-deep'] = { far: 'canal-house-deep', base: 'canal-house' };
   const ITEMS = {
@@ -38,7 +40,7 @@ const Art = (() => {
     garland: 'items/garland', tissue: 'items/tissue', cake: 'items/cake', sponge: 'items/sponge',
     wetshirt: 'items/wet-shirt', jasmine: 'items/jasmine-garland',
     orangepeel: 'items/orange-peel', lunchbox: 'items/lunchbox', key: 'items/key', talisman: 'items/talisman',
-    bananabunch: 'items/banana-bunch', gas: 'fx/gas-puff1',
+    bananabunch: 'items/banana-bunch', gas: 'fx/gas-puff1', bottlehalf: 'items/bottle-half', bottleempty: 'items/bottle-empty',
   };
   const GOALS = {
     basket: 'goals/basket', trashBin: 'goals/bin', broomBin: 'goals/bucket', toybox: 'goals/box',
@@ -51,6 +53,8 @@ const Art = (() => {
     momlap: 'goals/mom-lap',
     ghostbin: 'goals/ghost-bin', pinto: 'goals/pinto', haybasket: 'goals/hay-basket', window2: 'goals/window2',
     bananapit: 'goals2/banana-pit',
+    draingrate: 'goals6/drain-grate', gutter: 'goals6/gutter', roadbush: 'goals6/roadside-bush', speakergap: 'goals6/speaker-gap',
+    recyclebin: 'goals6/recycle-bin', handbin: 'goals6/handheld-bin',
   };
   // Goals that have a separate front-lip image (drawn over things sinking into them)
   const GOAL_FRONTS = {
@@ -61,6 +65,8 @@ const Art = (() => {
     stallgap: 'goals/stall-gap-front', clothesline: 'goals/clothesline-front', momlap: 'goals/mom-lap-front',
     ghostbin: 'goals/ghost-bin-front', pinto: 'goals/pinto-front', haybasket: 'goals/hay-basket-front',
     window2: 'goals/window2-front', bananapit: 'goals2/banana-pit-front',
+    draingrate: 'goals6/drain-grate-front', gutter: 'goals6/gutter-front', roadbush: 'goals6/roadside-bush-front',
+    speakergap: 'goals6/speaker-gap-front', recyclebin: 'goals6/recycle-bin-front', handbin: 'goals6/handheld-bin-front',
   };
   // Rim line relative to the level's target.y: v1 goals sit 10 units above it, the v2 goals on it
   const GOAL_RIM_DY = { urinal: 0, bush: 0 };
@@ -190,6 +196,21 @@ const Art = (() => {
     'ui/pressure-frame', 'ui/pressure-fill', 'ui/suspect-eye', 'ui/btn-release', 'ui/btn-cough'];
   function levelIds(lv) {
     const ids = sceneIds(lv.scene);
+    if (lv.city) { // world 9: the people / camera / cars of this level and the shared pieces
+      const c = lv.city, want = [];
+      if (c.cctv) want.push('npc6/cctv-');
+      if (c.drone) want.push('npc6/drone-');
+      if (c.guard) want.push('npc6/guard-');
+      if (c.dog) want.push('npc6/dog-', 'fx/woof');
+      if (c.cars) want.push('npc6/pickup-', 'npc6/family-van-', 'fx/water-spray');
+      if (c.volunteer) want.push('npc6/volunteer-');
+      if (c.runners) want.push('npc6/runner-');
+      if (c.sign) want.push('obstacles6/no-pee-sign');
+      if (c.bucket) want.push('obstacles6/cement-bucket', 'items/bottle-upright', 'ui/bottle-bonus');
+      want.push('hero/sneak-look', 'hero/blinded', 'hero/caught-run', 'ui/cctv-warn', 'fx/camera-flash');
+      for (const k of Object.keys(M.sprites)) if (want.some(w => k.startsWith(w))) ids.push(k);
+      return ids;
+    }
     if (lv.mode !== 'fart' || !lv.fart) return ids;
     ids.push(...FART_COMMON);
     const kinds = new Set(lv.fart.npcs.map(n => n.kind));

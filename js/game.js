@@ -290,6 +290,7 @@
     levelLoadTime = time;
     initGhosts();
     initFart();
+    initCity();
     coins = (level.coins || []).map(c => ({ x: c.x, y: c.y, taken: false }));
 
     // Reset obstacles
@@ -341,13 +342,14 @@
     5: 'assets/Art/web/ui-world-office.png', 6: 'assets/Art/web/ui-world-travel.png',
     7: 'assets/Art/web/ui-world-chaos.png', 8: 'assets/Art/web/ui-world-pee2.png',
     9: 'assets/Art/web/ui-world-ghost.png', 10: 'assets/Art/web/ui-world-silent.png',
+    11: 'assets/Art/web/ui-world-city.png',
   };
   const STAR_IMG = '<img class="star-ico" src="assets/Art/web/ui-star.png" alt="★" />';
   const EMPTY_IMG = '<img class="star-ico" src="assets/Art/web/ui-empty.png" alt="☆" />';
   function starsHtml(n) { return STAR_IMG.repeat(n) + EMPTY_IMG.repeat(3 - n); }
 
   function songForLevel(lv) {
-    return { 1: 'home', 2: 'chaos', 3: 'outside', 4: 'bonus', 5: 'home', 6: 'outside', 7: 'chaos', 8: 'bonus', 9: 'bonus', 10: 'home' }[lv.world] || 'home';
+    return { 1: 'home', 2: 'chaos', 3: 'outside', 4: 'bonus', 5: 'home', 6: 'outside', 7: 'chaos', 8: 'bonus', 9: 'bonus', 10: 'home', 11: 'outside' }[lv.world] || 'home';
   }
 
   function syncSliderLabels() {
@@ -855,6 +857,7 @@
     updateGhosts(dt);
     updateFart(dt);
     if (F && pull.active) updateFanPreview();
+    updateCity(dt);
 
     // Fan oscillation
     if (level.fan) {
@@ -1029,6 +1032,8 @@
             fxEvent('coin', c.x, c.y);
           }
         }
+        // World 9: sign, guard, dog (and the target while the dog is using it)
+        if (C && cityDrop(sp)) { streamParticles.splice(i, 1); continue; }
 
         // Hit target
         if (sp.x > targetX - t.w / 2 + 8 && sp.x < targetX + t.w / 2 - 8 && sp.y > t.y - 14 && sp.y < t.y + 42) {
@@ -1213,6 +1218,9 @@
           return;
         }
       }
+      // World 9: swinging bucket, runners, the wobbly half bottle
+      if (C && cityProjectile(pType)) return;
+      if (!projectile) return;
       // World 7 ghosts
       if (ghosts.length && ghostsHitProjectile(pType)) return;
       if (!projectile) return;
@@ -1274,6 +1282,7 @@
         }
         const hadBounce = projectile.bounces > 0;
         const rimHit = projectile.rimHit;
+        if (C) cityLanded(projectile);
         ghostTrail = [...currentTrail];
         projectile = null;
         onTargetHit(rimHit ? 'ติดขอบแล้วลง! ใจหายใจคว่ำ' : hadBounce ? 'ชิ่งเทพลงเป้า!' : 'ลงเป้าสวยงาม!');
@@ -3012,6 +3021,7 @@
   }
 
   function drawPlayer() {
+    if (C && Art.enabled() && drawCityHero()) return;
     if (Art.enabled() && drawHeroArt()) return;
     // Hand-drawn body in the same style as the hero art (used while undressing, and as fallback)
     const px = level.playerX;
@@ -4785,6 +4795,524 @@
   }
 
 
+  // =====================================================================
+  // ====  World 9 "กลางเมืองไม่มีห้องน้ำ" (art pack v6, level.city)  ====
+  // =====================================================================
+  // Watchers that catch you while you pee: a sweeping CCTV camera, a drone, a guard with a flashlight and
+  // a family van; a stray dog that takes the target first; a no-pee sign in the way; a swinging cement bucket,
+  // a half-full bottle (wobbly spin, upright bonus) and a bin carried by a walking volunteer between runners.
+  let C = null;
+  const GUARD_DIR = Math.PI - 0.05, GUARD_HALF = 0.36; // the flashlight beam: to the left, a little down
+  const isCity = () => !!(level && level.city);
+  function cSpr(id) { return (window.ART_MANIFEST && window.ART_MANIFEST.sprites[id]) || null; }
+  function cSize(id) { const s = cSpr(id); return s && s.pixels ? [s.pixels[0] / 2, s.pixels[1] / 2] : [100, 100]; }
+  // top-left of a sprite drawn with its manifest anchor at (x, y)
+  function cBox(id, x, y) {
+    const s = cSpr(id), [w, h] = cSize(id), a = (s && s.anchor) || [0.5, 1];
+    return { x: x - w * a[0], y: y - h * a[1], w, h };
+  }
+  function cPoint(id, key, x, y, flip) {
+    const s = cSpr(id), b = cBox(id, x, y), p = s && s[key];
+    if (!p) return { x: b.x + b.w / 2, y: b.y + b.h / 2 };
+    return { x: b.x + (flip ? 1 - p[0] : p[0]) * b.w, y: b.y + p[1] * b.h };
+  }
+  function cHit(id, x, y, flip) { // hitbox in world units, mirrored when flipped
+    const s = cSpr(id), b = cBox(id, x, y), hb = (s && s.hitbox) || [0, 0, 1, 1];
+    const hx = flip ? 1 - hb[0] - hb[2] : hb[0];
+    return { x: b.x + hx * b.w, y: b.y + hb[1] * b.h, w: hb[2] * b.w, h: hb[3] * b.h };
+  }
+  const inBox = (px, py, r, bx) => px + r > bx.x && px - r < bx.x + bx.w && py + r > bx.y && py - r < bx.y + bx.h;
+
+  function initCity() {
+    C = null;
+    if (!isCity()) return;
+    const c = level.city;
+    C = {
+      c, tl: 0, caught: null, caughtT: 0, heroPose: null, dogWet: 0, barkT: 0, guardCalled: -1, flashT: 0,
+      dogDrops: [], uprightT: 0, warned: {}, splashT: 0, hand: null, cheer: false,
+    };
+  }
+  // level time for the city schedules (stops while a menu is open, like world 8)
+  function cityPaused() {
+    if (!playingStarted || document.hidden) return true;
+    return !titleOverlay.classList.contains('hidden') || !levelsModal.classList.contains('hidden');
+  }
+
+  // ---------- schedules (pure functions of level time) ----------
+  function cctvAngle(tl) { // degrees: 0 = looking straight left, negative = looking down
+    const k = C.c.cctv, u = (tl % k.period) / k.period;
+    return k.to + (k.from - k.to) * (0.5 - 0.5 * Math.cos(u * Math.PI * 2));
+  }
+  function cctvGeom(tl, pose) {
+    const k = C.c.cctv, id = 'npc6/cctv-' + (pose || 'idle');
+    const b = cBox(id, k.x, k.y), s = cSpr(id) || {};
+    const pv = s.pivot || [0.89, 0.74], ln = s.lens || [0.34, 0.61];
+    const px = b.x + pv[0] * b.w, py = b.y + pv[1] * b.h;
+    const a = (cctvAngle(tl) * Math.PI) / 180; // the body turns with the view (lens on the left)
+    const rot = a; // canvas rotation of a lens that points left: a < 0 turns it to look down-left
+    const lx0 = b.x + ln[0] * b.w - px, ly0 = b.y + ln[1] * b.h - py;
+    const lx = px + lx0 * Math.cos(rot) - ly0 * Math.sin(rot), ly = py + lx0 * Math.sin(rot) + ly0 * Math.cos(rot);
+    return { id, px, py, rot, lx, ly, dir: Math.PI + a }; // view direction (screen angle, y down)
+  }
+  function droneState(tl) {
+    const d = C.c.drone;
+    const span = d.maxX - d.minX;
+    const u = ((tl * d.speed + (d.start || 0)) % (span * 2) + span * 2) % (span * 2);
+    const x = u < span ? d.minX + u : d.maxX - (u - span);
+    const photo = tl >= d.photo.at && ((tl - d.photo.at) % d.photo.period) < d.photo.dur;
+    return { x, y: d.y + Math.sin(tl * 2.2) * 6, photo, flip: u < span }; // the art faces left
+  }
+  function guardState(tl) {
+    const g = C.c.guard;
+    if (!g) return null;
+    // the dog's bark calls the guard straight away
+    if (C.guardCalled >= 0 && tl >= C.guardCalled) {
+      const k = tl - C.guardCalled;
+      if (k < g.walkIn) return { x: g.startX + (g.stopX - g.startX) * (k / g.walkIn), mode: 'in', called: true };
+      if (k < g.walkIn + g.shine) return { x: g.stopX, mode: 'shine', called: true };
+      if (k < g.walkIn + g.shine + g.walkOut) return { x: g.stopX + (g.startX - g.stopX) * ((k - g.walkIn - g.shine) / g.walkOut), mode: 'out', called: true };
+    }
+    if (tl < g.at) return { x: g.startX + 300, mode: 'off' };
+    const k = (tl - g.at) % g.period;
+    if (k < g.walkIn) return { x: g.startX + (g.stopX - g.startX) * (k / g.walkIn), mode: 'in' };
+    if (k < g.walkIn + g.shine) return { x: g.stopX, mode: 'shine' };
+    if (k < g.walkIn + g.shine + g.walkOut) return { x: g.stopX + (g.startX - g.stopX) * ((k - g.walkIn - g.shine) / g.walkOut), mode: 'out' };
+    return { x: g.startX + 300, mode: 'off' };
+  }
+  function dogState(tl) {
+    const d = C.c.dog;
+    if (!d) return null;
+    if (tl < d.at) return { x: d.homeX, mode: 'off' };
+    const k = (tl - d.at) % d.period;
+    if (k < d.walk) return { x: d.homeX + (d.markX - d.homeX) * (k / d.walk), mode: 'in' };
+    if (k < d.walk + d.mark) return { x: d.markX, mode: 'mark' };
+    if (k < d.walk * 2 + d.mark) return { x: d.markX + (d.homeX - d.markX) * ((k - d.walk - d.mark) / d.walk), mode: 'out' };
+    return { x: d.homeX, mode: 'off' };
+  }
+  function carsAt(tl) { // vehicles on the road: [{kind, x, look}]
+    const out = [];
+    for (const v of C.c.cars || []) {
+      if (tl < v.at) continue;
+      const k = (tl - v.at) % v.period;
+      const x = v.fromX - k * v.speed;
+      if (x < -320) continue;
+      out.push({ v, kind: v.kind, x, look: v.kind === 'van' && x < v.lookFrom && x > v.lookTo });
+    }
+    return out;
+  }
+  function bucketAngle(tl) { const b = C.c.bucket; return b.amp * Math.sin((tl / b.period) * Math.PI * 2); }
+  function volunteerX(tl) {
+    const v = C.c.volunteer, span = v.maxX - v.minX;
+    const u = ((tl * v.speed) % (span * 2) + span * 2) % (span * 2);
+    return { x: u < span ? v.maxX - u : v.minX + (u - span), flip: u >= span };
+  }
+  function runnersAt(tl) {
+    const out = [];
+    const r = C.c.runners;
+    if (!r) return out;
+    for (const rr of r.list) {
+      const t0 = r.at + rr.delay;
+      if (tl < t0) continue;
+      const k = (tl - t0) % r.period;
+      const x = r.fromX - k * rr.speed;
+      if (x < -120) continue;
+      out.push({ kind: rr.kind, x, frame: Math.floor(tl * 7 + rr.delay * 3) % 2 ? 'run1' : 'run2' });
+    }
+    return out;
+  }
+
+  // ---------- who can see the hero right now ----------
+  function heroPoints() {
+    const x = level.playerX, b = playerBaseY();
+    return [[x, b - 12], [x, b - 90], [x, b - 165]];
+  }
+  function inCone(ox, oy, dir, half, len, px, py) {
+    const dx = px - ox, dy = py - oy, d = Math.hypot(dx, dy);
+    if (d > len || d < 1) return false;
+    let da = Math.atan2(dy, dx) - dir;
+    while (da > Math.PI) da -= Math.PI * 2;
+    while (da < -Math.PI) da += Math.PI * 2;
+    return Math.abs(da) < half;
+  }
+  // [{who, kind}] watchers whose view covers the hero at level time tl
+  function cityWatchersAt(tl) {
+    const out = [], c = C.c, pts = heroPoints();
+    if (c.cctv) {
+      const g = cctvGeom(tl);
+      const half = (c.cctv.half * Math.PI) / 180;
+      if (pts.some(p => inCone(g.lx, g.ly, g.dir, half, 1500, p[0], p[1]))) out.push('cctv');
+    }
+    if (c.drone) {
+      const d = droneState(tl);
+      if (!d.photo) {
+        const ln = cPoint('npc6/drone-fly1', 'lens', d.x, d.y, d.flip);
+        const half = (c.drone.half * Math.PI) / 180;
+        if (pts.some(p => inCone(ln.x, ln.y, Math.PI / 2, half, 700, p[0], p[1]))) out.push('drone');
+      }
+    }
+    const gs = guardState(tl);
+    if (gs && gs.mode === 'shine') {
+      const ln = cPoint('npc6/guard-shine', 'lens', gs.x, GROUND_Y, false);
+      if (pts.some(p => p[0] < ln.x && inCone(ln.x, ln.y, GUARD_DIR, GUARD_HALF, 1300, p[0], p[1]))) out.push('guard');
+    }
+    for (const car of carsAt(tl)) if (car.look) out.push('van');
+    return out;
+  }
+  function cityWarnAt(tl) { // anything that will see the hero within the next second
+    for (let k = 0.1; k <= 1.0; k += 0.15) { const w = cityWatchersAt(tl + k); if (w.length) return w[0]; }
+    return null;
+  }
+  function citySafeNow() { return !cityWatchersAt(C.tl).length; }
+
+  function cityCaught(kind) {
+    if (phase === 'ended' || C.caught) return;
+    C.caught = kind; C.caughtT = 0;
+    if (phase === 'streaming') stopStream();
+    shakeMag = 12;
+    C.flashT = 0.5;
+    SoundFX.cameraFlash();
+    const msgs = {
+      cctv: ['📸', 'กล้องถ่ายไว้หมดแล้ว!', 'ภาพชัดแจ๋ว เดี๋ยวขึ้นกลุ่มไลน์หมู่บ้าน... ฉี่ตอนกล้องส่ายไปอีกทางนะ'],
+      drone: ['🚁', 'โดรนถ่ายติดเต็มๆ!', 'ภาพจากโดรนขึ้นจอใหญ่หน้าเวที! รอตอนโดรนหันไปถ่ายพลุ หรือบินไปไกลๆ'],
+      guard: ['🔦', 'ยามส่องไฟเจอ!', 'ยามเป่านกหวีดปรี๊ดๆ หยุดฉี่ตอนเห็นยามเดินมานะ'],
+      van: ['🚐', 'ญาติในรถตู้เห็นคาตา!', 'ทั้งคันหันมามอง ยายปิดตาหลานไม่ทัน รอให้รถตู้ผ่านไปก่อน'],
+      sign: ['🪧', 'ฉี่โดนป้ายห้ามฉี่!', 'โดนปรับ 2,000 บาท! ต้องฉี่โค้งข้ามป้ายลงพุ่มไม้'],
+      guardwet: ['💦', 'ฉี่โดนยาม!', 'ยามเปียกทั้งตัว... วิ่งหนีไม่ทันแล้ว'],
+      runner: ['🏃', 'ปาโดนนักวิ่ง!', 'ขวดกระแทกหัวนักวิ่งเต็มๆ รอให้นักวิ่งผ่านไปก่อนค่อยโยน'],
+    };
+    const m = msgs[kind] || ['😱', 'โดนจับได้!', ''];
+    showToast(m[0] + ' ' + m[1], 'danger', 2);
+    triggerFail(m[0], m[1], m[2]);
+  }
+
+  function updateCity(dt) {
+    if (!isCity() || !C) return;
+    if (C.flashT > 0) C.flashT -= dt;
+    if (phase === 'ended') { C.caughtT += dt; return; }
+    if (cityPaused()) return;
+    C.tl += dt;
+    const tl = C.tl, c = C.c;
+    if (C.dogWet > 0) C.dogWet -= dt;
+    if (c.guard && C.guardCalled >= 0 && tl > C.guardCalled + c.guard.walkIn + c.guard.shine + c.guard.walkOut) C.guardCalled = -1;
+    if (C.barkT > 0) C.barkT -= dt;
+    if (C.uprightT > 0) C.uprightT -= dt;
+    // a bin that walks: the target follows the volunteer's hands
+    if (c.volunteer) {
+      const v = volunteerX(tl), id = 'npc6/volunteer-' + (Math.floor(tl * 3) % 2 ? 'walk1' : 'walk2');
+      const h = cPoint(id, 'hand', v.x, GROUND_Y, v.flip);
+      targetX = h.x + (v.flip ? 15 : -15);
+      C.hand = h;
+    }
+    // wind from the Songkran pickup's water guns
+    C.extraWind = 0;
+    for (const car of c.cars ? carsAt(tl) : []) if (car.kind === 'pickup' && car.x > -100 && car.x < 1250) C.extraWind = car.v.wind || 0;
+    if (C.extraWind) {
+      currentWindX += C.extraWind;
+      C.splashT -= dt;
+      if (C.splashT <= 0) { C.splashT = 0.6; SoundFX.splash(); }
+    }
+    // the dog's own marking drops (cartoon, they do not count)
+    const ds = dogState(tl);
+    if (ds && ds.mode === 'mark') {
+      const m = cPoint('npc6/dog-mark', 'mark', ds.x, GROUND_Y, false);
+      if (Math.random() < dt * 22) C.dogDrops.push({ x: m.x, y: m.y, vx: -30 - Math.random() * 30, vy: -20, life: 0.8 });
+    }
+    for (const d of C.dogDrops) { d.vy += 900 * dt; d.x += d.vx * dt; d.y += d.vy * dt; d.life -= dt; }
+    C.dogDrops = C.dogDrops.filter(d => d.life > 0 && d.y < GROUND_Y + 4);
+
+    // warnings, one per approach
+    const w = level.mode === 'stream' ? cityWarnAt(tl) : null;
+    if (w && !cityWatchersAt(tl).length) {
+      const key = w + Math.floor(tl / 2);
+      if (!C.warned[key]) {
+        C.warned[key] = 1;
+        const tx = { cctv: '📹 กล้องกำลังหันมา! หยุดฉี่ก่อน', drone: '🚁 โดรนบินมาแล้ว!', guard: '🔦 ยามเดินมาแล้ว!', van: '🚐 รถตู้ครอบครัวมาแล้ว!' }[w];
+        showToast(tx, 'danger', 1.1);
+        SoundFX.coverWarn();
+      }
+    }
+    // caught while peeing
+    if (phase === 'streaming') {
+      const seen = cityWatchersAt(tl);
+      if (seen.length) { cityCaught(seen[0]); return; }
+    }
+  }
+
+  // stream drops: sign, guard, dog, a target the dog is using. Returns true when the drop is used up.
+  function cityDrop(sp) {
+    if (!C) return false;
+    const c = C.c, tl = C.tl;
+    if (c.sign) {
+      const hb = cHit('obstacles6/no-pee-sign', c.sign.x, GROUND_Y, false);
+      if (inBox(sp.x, sp.y, 2, hb)) { cityCaught('sign'); return true; }
+    }
+    const gs = guardState(tl);
+    if (gs && gs.mode !== 'off') {
+      const id = gs.mode === 'shine' ? 'npc6/guard-shine' : 'npc6/guard-walk1';
+      if (inBox(sp.x, sp.y, 2, cHit(id, gs.x, GROUND_Y, gs.mode === 'in'))) { cityCaught('guardwet'); return true; }
+    }
+    const ds = dogState(tl);
+    if (ds && ds.mode !== 'off') {
+      const id = ds.mode === 'mark' ? 'npc6/dog-mark' : 'npc6/dog-walk1';
+      const flip = ds.mode === 'in';
+      const hb = cHit(id, ds.x, GROUND_Y, flip);
+      const t = level.target;
+      const inTarget = ds.mode === 'mark' && sp.x > targetX - t.w / 2 && sp.x < targetX + t.w / 2 && sp.y > t.y - 14 && sp.y < t.y + 42;
+      if (inBox(sp.x, sp.y, 3, hb) || inTarget) {
+        if (C.dogWet <= 0) {
+          C.dogWet = 1.2; C.barkT = 2.2;
+          SoundFX.bark();
+          showToast('🐶 โดนหมา! หมาเห่าเรียกยาม', 'danger', 1.5);
+          if (c.guard && C.guardCalled < 0) C.guardCalled = tl + 0.6;
+        }
+        messCount++;
+        return true;
+      }
+    }
+    return false;
+  }
+  // thrown items: the swinging bucket bounces them, runners end the level, the half bottle wobbles
+  function cityProjectile(pType) {
+    if (!C || !projectile) return false;
+    const c = C.c, tl = C.tl, p = projectile;
+    if (p.type === 'bottlehalf') { // water sloshing inside: the spin speeds up and slows down
+      p.vrot = (p.spin0 || (p.spin0 = p.vrot)) * (0.45 + 0.9 * Math.abs(Math.sin(p.life * 5.3 + 0.7)));
+    }
+    if (c.bucket && !(p.bucketCd > 0)) {
+      const b = c.bucket, a = (bucketAngle(tl) * Math.PI) / 180;
+      // into the bucket's own frame: undo the swing around the hook
+      const dx = p.x - b.x, dy = p.y - b.y;
+      const lx = dx * Math.cos(-a) - dy * Math.sin(-a), ly = dx * Math.sin(-a) + dy * Math.cos(-a);
+      const [w, h] = cSize('obstacles6/cement-bucket'), hb = cSpr('obstacles6/cement-bucket').hitbox;
+      const box = { x: -w / 2 + hb[0] * w, y: b.cable + hb[1] * h, w: hb[2] * w, h: hb[3] * h };
+      if (inBox(lx, ly, pType.radius * 0.6, box)) {
+        p.bucketCd = 0.25; C.bucketHits = (C.bucketHits || 0) + 1;
+        // push back out the way it came, lose most of the speed
+        p.vx = -p.vx * 0.35 + Math.cos(a) * 40;
+        p.vy = Math.abs(p.vy) * 0.25 + 60;
+        p.bounces++;
+        SoundFX.clang();
+        shakeMag = 6;
+        spawnBurst(p.x, p.y, '#cbd5e1', 10);
+        showToast('🔔 เคร้ง! ชนถังปูน', '', 0.9);
+      }
+    }
+    if (p.bucketCd > 0) p.bucketCd -= 1 / 60;
+    for (const r of runnersAt(tl)) {
+      const hb = cHit('npc6/' + r.kind + '-' + r.frame, r.x, GROUND_Y, false);
+      if (inBox(p.x, p.y, pType.radius * 0.6, hb)) {
+        C.runnerHit = { kind: r.kind, x: r.x };
+        spawnBurst(p.x, p.y, '#fde047', 14);
+        ghostTrail = [...currentTrail];
+        projectile = null;
+        SoundFX.thud();
+        cityCaught('runner');
+        return true;
+      }
+    }
+    return false;
+  }
+  // a thrown item went into the bin: the half bottle standing upright is a bonus
+  function cityLanded(p) {
+    if (!C || !p) return;
+    if (C.c.volunteer) C.cheer = true;
+    if (p.type !== 'bottlehalf') return;
+    // the bottle picture leans about 30° to the right: upright when turned back by that much
+    let r = (p.rot + 0.52) % (Math.PI * 2);
+    if (r > Math.PI) r -= Math.PI * 2;
+    if (r < -Math.PI) r += Math.PI * 2;
+    if (Math.abs(r) < 0.4) {
+      C.uprightT = 2.4; coinsCollected++;
+      SoundFX.coin();
+      showToast('🍾 ขวดลงแบบตั้งตรง! โบนัส', 'good', 1.8);
+    }
+  }
+  // the hero's extra poses (full body with head): sneaking, blinded, running away
+  function cityHeroId() {
+    if (!C || !isCity()) return null;
+    if (C.caught && C.caught !== 'runner' && C.caught !== 'sign') return C.caughtT < 0.9 ? 'hero/blinded' : 'hero/caught-run';
+    if (level.mode === 'stream' && phase === 'aim' && cityWarnAt(C.tl)) return 'hero/sneak-look';
+    return null;
+  }
+  function drawCityHero() {
+    const id = cityHeroId();
+    if (!id) return false;
+    const im = Art.get(id);
+    if (!im) return false;
+    const [w, h] = cSize(id);
+    let x = level.playerX;
+    if (id === 'hero/caught-run') x -= Math.min(160, (C.caughtT - 0.9) * 220);
+    drawShadow(x, playerBaseY() + 2, 34, 9, 0.24);
+    ctx.drawImage(im, x - w / 2, playerBaseY() - h, w, h);
+    return true;
+  }
+
+  // ---------- drawing (same list format as world 8) ----------
+  function cityDrawList() {
+    const out = [];
+    if (!C) return out;
+    const tl = C.tl, c = C.c;
+    const img = (L, id, x, y, o = {}) => {
+      const [w0, h0] = cSize(id), s = cSpr(id) || {}, a = s.anchor || [0.5, 1];
+      out.push({ L, t: 'img', id, x, y, w: o.w || w0, h: o.h || h0, ax: o.ax ?? a[0], ay: o.ay ?? a[1], flip: !!o.flip, alpha: o.alpha ?? 1, rot: o.rot || 0 });
+    };
+    // back layer: cars on the road, the volunteer behind his bin
+    for (const car of c.cars ? carsAt(tl) : []) {
+      const id = car.kind === 'pickup' ? 'npc6/pickup-splash' + (Math.floor(tl * 6) % 2 + 1) : car.look ? 'npc6/family-van-look' : 'npc6/family-van-drive';
+      img(0, id, car.x, car.v.base);
+      if (car.kind === 'pickup') img(0, 'fx/water-spray', car.x + 110, car.v.base - 120, { ay: 0.5, alpha: 0.8 + Math.sin(tl * 12) * 0.2, rot: 0.2 });
+    }
+    if (c.volunteer) {
+      const v = volunteerX(tl);
+      const id = C.cheer || (phase === 'ended' && playerEmotion === 'win') ? 'npc6/volunteer-cheer' : 'npc6/volunteer-' + (Math.floor(tl * 3) % 2 ? 'walk1' : 'walk2');
+      img(0, id, v.x, GROUND_Y, { flip: v.flip });
+    }
+    // front layer
+    if (c.sign) img(1, 'obstacles6/no-pee-sign', c.sign.x, GROUND_Y);
+    if (c.bucket) {
+      const b = c.bucket, a = (bucketAngle(tl) * Math.PI) / 180;
+      const ex = b.x - Math.sin(a) * b.cable, ey = b.y + Math.cos(a) * b.cable;
+      out.push({ L: 1, t: 'line', x1: b.x, y1: b.y - 20, x2: ex, y2: ey, color: 0x3f3f46, width: 3 });
+      img(1, 'obstacles6/cement-bucket', ex, ey, { ax: 0.5, ay: 0, rot: a });
+    }
+    const ds = dogState(tl);
+    if (ds && ds.mode !== 'off') {
+      const pose = C.dogWet > 0 ? 'wet' : C.barkT > 0 ? 'bark' : ds.mode === 'mark' ? 'mark' : Math.floor(tl * 6) % 2 ? 'walk1' : 'walk2';
+      img(1, 'npc6/dog-' + pose, ds.x, GROUND_Y, { flip: ds.mode === 'in' && pose.startsWith('walk') });
+      if (C.barkT > 0) img(1, 'fx/woof', ds.x + 40, GROUND_Y - 80, { ay: 0.5, alpha: Math.min(1, C.barkT) });
+    }
+    for (const d of C.dogDrops) out.push({ L: 1, t: 'circle', x: d.x, y: d.y, r: 2.6, color: 0xfacc15, alpha: 0.9 });
+    const gs = guardState(tl);
+    if (gs && gs.mode !== 'off') {
+      const caught = C.caught === 'guard' || C.caught === 'guardwet';
+      const pose = C.caught === 'guardwet' ? 'wet' : caught && C.caughtT > 0.4 ? 'angry' : gs.mode === 'shine' ? 'shine' : Math.floor(tl * 3) % 2 ? 'walk1' : 'walk2';
+      img(1, 'npc6/guard-' + pose, gs.x, GROUND_Y, { flip: gs.mode === 'in' && pose.startsWith('walk') });
+      if (gs.mode === 'shine' && pose === 'shine') {
+        const ln = cPoint('npc6/guard-shine', 'lens', gs.x, GROUND_Y, false);
+        const L = ln.x + 30, a0 = GUARD_DIR - GUARD_HALF, a1 = GUARD_DIR + GUARD_HALF;
+        out.push({ L: 2, t: 'poly', pts: [ln.x, ln.y, ln.x + Math.cos(a0) * L * 1.3, ln.y + Math.sin(a0) * L * 1.3, ln.x + Math.cos(a1) * L * 1.3, ln.y + Math.sin(a1) * L * 1.3], color: 0xfff3b0, alpha: 0.3 });
+      }
+    }
+    for (const r of runnersAt(tl)) {
+      const hit = C.runnerHit && C.runnerHit.kind === r.kind;
+      img(1, 'npc6/' + r.kind + '-' + (hit ? 'hit' : r.frame), hit ? C.runnerHit.x : r.x, GROUND_Y);
+    }
+    if (c.cctv) {
+      const pose = C.caught === 'cctv' ? 'caught' : cityWarnAt(tl) === 'cctv' || cityWatchersAt(tl).includes('cctv') ? 'alert' : 'idle';
+      const g = cctvGeom(tl, pose);
+      const half = (c.cctv.half * Math.PI) / 180, L = 1500;
+      out.push({ L: 2, t: 'poly', pts: [g.lx, g.ly, g.lx + Math.cos(g.dir - half) * L, g.ly + Math.sin(g.dir - half) * L, g.lx + Math.cos(g.dir + half) * L, g.ly + Math.sin(g.dir + half) * L], color: pose === 'idle' ? 0x60a5fa : 0xef4444, alpha: 0.32, clipY: GROUND_Y });
+      const [w, h] = cSize(g.id), s = cSpr(g.id), pv = s.pivot;
+      out.push({ L: 1, t: 'img', id: g.id, x: g.px, y: g.py, w, h, ax: pv[0], ay: pv[1], flip: false, alpha: 1, rot: g.rot });
+      if (pose === 'alert') img(3, 'ui/cctv-warn', c.cctv.x - 70, c.cctv.y + 10, { ay: 0.5, alpha: Math.floor(tl * 8) % 2 ? 0.5 : 1, w: 44, h: 44 });
+      if (C.caught === 'cctv' && C.flashT > 0) img(3, 'fx/camera-flash', g.lx, g.ly, { ay: 0.5, alpha: Math.min(1, C.flashT * 3) });
+    }
+    if (c.drone) {
+      const d = droneState(tl);
+      const warn = cityWarnAt(tl) === 'drone' || cityWatchersAt(tl).includes('drone');
+      const id = d.photo ? 'npc6/drone-photo' : warn || C.caught === 'drone' ? 'npc6/drone-alert' : 'npc6/drone-fly' + (Math.floor(tl * 12) % 2 + 1);
+      if (!d.photo) {
+        const ln = cPoint(id, 'lens', d.x, d.y, d.flip), half = (c.drone.half * Math.PI) / 180, L = 700;
+        out.push({ L: 2, t: 'poly', pts: [ln.x, ln.y, ln.x + Math.cos(Math.PI / 2 - half) * L, ln.y + Math.sin(Math.PI / 2 - half) * L, ln.x + Math.cos(Math.PI / 2 + half) * L, ln.y + Math.sin(Math.PI / 2 + half) * L], color: warn ? 0xef4444 : 0x60a5fa, alpha: 0.3, clipY: GROUND_Y });
+      }
+      img(1, id, d.x, d.y, { flip: d.flip });
+      if (warn && !d.photo) img(3, 'ui/cctv-warn', d.x, d.y - 60, { ay: 0.5, alpha: Math.floor(tl * 8) % 2 ? 0.5 : 1, w: 40, h: 40 });
+      if (C.caught === 'drone' && C.flashT > 0) img(3, 'fx/camera-flash', d.x, d.y + 40, { ay: 0.5, alpha: Math.min(1, C.flashT * 3) });
+    }
+    if (C.uprightT > 0) {
+      img(3, 'items/bottle-upright', targetX, level.target.y - 30, { ay: 0.5, w: 40, h: 40 });
+      img(3, 'ui/bottle-bonus', targetX, level.target.y - 90 - (2.4 - C.uprightT) * 12, { ay: 0.5, alpha: Math.min(1, C.uprightT) });
+    }
+    if (window.__zyDebugBoxes) {
+      const hp = heroPoints();
+      for (const p of hp) out.push({ L: 3, t: 'circle', x: p[0], y: p[1], r: 5, color: 0x3b82f6, alpha: 0.9 });
+      if (c.sign) { const hb = cHit('obstacles6/no-pee-sign', c.sign.x, GROUND_Y, false); out.push({ L: 3, t: 'rect', ...hb, color: 0xef4444, alpha: 0.25 }); }
+      if (c.cctv) { const g = cctvGeom(tl); out.push({ L: 3, t: 'circle', x: g.px, y: g.py, r: 5, color: 0x22c55e, alpha: 1 }, { L: 3, t: 'circle', x: g.lx, y: g.ly, r: 5, color: 0xef4444, alpha: 1 }); }
+      if (gs && gs.mode !== 'off') { const hb = cHit(gs.mode === 'shine' ? 'npc6/guard-shine' : 'npc6/guard-walk1', gs.x, GROUND_Y, gs.mode === 'in'); out.push({ L: 3, t: 'rect', ...hb, color: 0xef4444, alpha: 0.2 }); }
+      if (ds && ds.mode !== 'off') { const hb = cHit(ds.mode === 'mark' ? 'npc6/dog-mark' : 'npc6/dog-walk1', ds.x, GROUND_Y, ds.mode === 'in'); out.push({ L: 3, t: 'rect', ...hb, color: 0xef4444, alpha: 0.2 }); }
+      for (const r of runnersAt(tl)) out.push({ L: 3, t: 'rect', ...cHit('npc6/' + r.kind + '-' + r.frame, r.x, GROUND_Y, false), color: 0xef4444, alpha: 0.2 });
+      if (c.bucket) {
+        const b = c.bucket, a = (bucketAngle(tl) * Math.PI) / 180, [w, h] = cSize('obstacles6/cement-bucket'), hb = cSpr('obstacles6/cement-bucket').hitbox;
+        const corners = [[-w / 2 + hb[0] * w, b.cable + hb[1] * h], [-w / 2 + (hb[0] + hb[2]) * w, b.cable + hb[1] * h], [-w / 2 + (hb[0] + hb[2]) * w, b.cable + (hb[1] + hb[3]) * h], [-w / 2 + hb[0] * w, b.cable + (hb[1] + hb[3]) * h]];
+        const pts = [];
+        for (const [lx, ly] of corners) pts.push(b.x + lx * Math.cos(a) - ly * Math.sin(a), b.y + lx * Math.sin(a) + ly * Math.cos(a));
+        out.push({ L: 3, t: 'poly', pts, color: 0xef4444, alpha: 0.3 });
+      }
+      if (C.hand) out.push({ L: 3, t: 'circle', x: C.hand.x, y: C.hand.y, r: 5, color: 0x22c55e, alpha: 1 });
+    }
+    return out;
+  }
+  function drawListCanvas(list, layers) {
+    for (const L of layers) for (const it of list) {
+      if (it.L !== L) continue;
+      const g = ctx;
+      g.save();
+      g.globalAlpha = it.alpha ?? 1;
+      if (it.t === 'img') {
+        const im = Art.get(it.id);
+        if (im) {
+          g.translate(it.x, it.y);
+          if (it.rot) g.rotate(it.rot);
+          if (it.flip) g.scale(-1, 1);
+          g.drawImage(im, -it.w * it.ax, -it.h * it.ay, it.w, it.h);
+        }
+      } else {
+        const col = '#' + it.color.toString(16).padStart(6, '0');
+        if (it.clipY) { g.beginPath(); g.rect(0, 0, WORLD_W, it.clipY); g.clip(); }
+        if (it.t === 'poly') {
+          g.fillStyle = col; g.beginPath(); g.moveTo(it.pts[0], it.pts[1]);
+          for (let i = 2; i < it.pts.length; i += 2) g.lineTo(it.pts[i], it.pts[i + 1]);
+          g.closePath(); g.fill();
+        } else if (it.t === 'rect') { g.fillStyle = col; g.fillRect(it.x, it.y, it.w, it.h); }
+        else if (it.t === 'circle') { g.fillStyle = col; g.beginPath(); g.arc(it.x, it.y, it.r, 0, Math.PI * 2); g.fill(); }
+        else if (it.t === 'line') { g.strokeStyle = col; g.lineWidth = it.width || 2; g.beginPath(); g.moveTo(it.x1, it.y1); g.lineTo(it.x2, it.y2); g.stroke(); }
+      }
+      g.restore();
+    }
+  }
+  function setupCityPixi() {
+    if (PX.city) for (const k of ['c0', 'c1', 'c2', 'c3']) PX.city[k].destroy({ children: true });
+    PX.city = null;
+    if (!isCity()) return;
+    const mkL = (parent) => { const c = new PIXI.Container(); parent.addChild(c); const g = new PIXI.Graphics(); c.addChild(g); c.g = g; c.pool = []; return c; };
+    // back pieces under the target (volunteer, cars), the rest over the actors
+    PX.city = { c0: mkL(PX.propsLayer), c1: mkL(PX.actorLayer), c2: mkL(PX.fxLayer), c3: mkL(PX.uiLayer) };
+    PX.city.mask = new PIXI.Graphics().rect(0, 0, WORLD_W, GROUND_Y).fill(0xffffff);
+    PX.city.c2.addChild(PX.city.mask);
+    PX.city.c2.g.mask = PX.city.mask;
+  }
+  function renderCityPixi() {
+    if (!PX.city) return;
+    const list = cityDrawList();
+    for (let L = 0; L < 4; L++) {
+      const c = PX.city['c' + L], g = c.g;
+      g.clear();
+      let si = 0;
+      for (const it of list) {
+        if (it.L !== L) continue;
+        if (it.t === 'poly') g.poly(it.pts).fill({ color: it.color, alpha: it.alpha });
+        else if (it.t === 'rect') g.rect(it.x, it.y, it.w, it.h).fill({ color: it.color, alpha: it.alpha });
+        else if (it.t === 'circle') g.circle(it.x, it.y, it.r).fill({ color: it.color, alpha: it.alpha });
+        else if (it.t === 'line') g.moveTo(it.x1, it.y1).lineTo(it.x2, it.y2).stroke({ width: it.width || 2, color: it.color });
+        else if (it.t === 'img') {
+          const tex = artTex(it.id);
+          if (!tex) continue;
+          let sp = c.pool[si];
+          if (!sp) { sp = new PIXI.Sprite(tex); c.addChild(sp); c.pool[si] = sp; }
+          si++;
+          sp.visible = true;
+          if (sp.texture !== tex) sp.texture = tex;
+          sp.anchor.set(it.ax, it.ay);
+          sp.position.set(it.x, it.y);
+          sp.scale.set((it.flip ? -1 : 1) * it.w / tex.width, it.h / tex.height);
+          sp.rotation = it.rot;
+          sp.alpha = it.alpha;
+        }
+      }
+      for (let i = si; i < c.pool.length; i++) c.pool[i].visible = false;
+    }
+  }
+
   // ---------- test bot for world 8 (debug builds only call it) ----------
   let botMem = { fanned: new Map(), lastFan: -9 };
   function botSimFan(p0, ang, pw, tl0) {
@@ -5374,6 +5902,8 @@
     drawSleeper();
     drawWalker();
     for (const g of ghosts) drawGhost(g);
+    const cityList = C ? cityDrawList() : null;
+    if (cityList) drawListCanvas(cityList, [0]);
     drawTarget();
     drawFloorStuff();
     drawCoins();
@@ -5383,7 +5913,9 @@
     drawBird();
     drawMom();
     drawProjectileAndStream();
+    if (cityList) drawListCanvas(cityList, [1, 2]);
     drawParticles();
+    if (cityList) drawListCanvas(cityList, [3]);
 
     ctx.restore();
   }
@@ -5720,6 +6252,7 @@
     PX.windPill = mk('windPill', 230, 52, 'uiLayer');
     PX.windPillKey = '';
     setupFartPixi();
+    setupCityPixi();
   }
 
   // ---------- Effects ----------
@@ -6049,6 +6582,7 @@
     if (birdState.poopY !== null) PX.poopG.circle(birdState.poopX, birdState.poopY, 7).fill(0xf8fafc).stroke({ width: 2, color: 0x1b1d24 });
 
     renderFartPixi();
+    renderCityPixi();
     drawAimPixi();
     drawProjectilePixi(dt);
 
@@ -6634,16 +7168,26 @@
         if (lv) MAP_NODES[lv.id] = [pin.anchor[0] * 100, pin.anchor[1] * 100];
       }
     }
+    // map page 5 (world 9 city)
+    const mp5 = window.ART_MANIFEST.mapPage5;
+    if (mp5 && mp5.suggestedPins) {
+      const lv11 = LEVELS.filter(l => l.world === 11);
+      for (const pin of mp5.suggestedPins) {
+        const lv = lv11[pin.level - 1];
+        if (lv) MAP_NODES[lv.id] = [pin.anchor[0] * 100, pin.anchor[1] * 100];
+      }
+    }
   })();
   const MAP_PAGES = [
     { img: 'assets/Art/web/map-v2.jpg', worlds: [1, 2, 3, 4] },
     { img: 'assets/Art/web/map-v3.jpg', worlds: [5, 6, 7, 8] },
     { img: 'assets/Art/web/map-v4.jpg', worlds: [9] },
     { img: 'assets/Art/web/map-v5.jpg', worlds: [10] },
+    { img: 'assets/Art/web/map-v6.jpg', worlds: [11] },
   ];
-  const PIN_COLORS = { 1: 'yellow', 2: 'sky-blue', 3: 'pink-red', 4: 'lime-green', 5: 'orange', 6: 'purple', 7: 'teal', 8: 'lime-green', 9: 'ghost', 10: 'green' };
+  const PIN_COLORS = { 1: 'yellow', 2: 'sky-blue', 3: 'pink-red', 4: 'lime-green', 5: 'orange', 6: 'purple', 7: 'teal', 8: 'lime-green', 9: 'ghost', 10: 'green', 11: 'city' };
   let mapPage = 0;
-  const pageOfLevel = (i) => { const w = LEVELS[i] && LEVELS[i].world; return w === 10 ? 3 : w >= 9 ? 2 : w >= 5 ? 1 : 0; };
+  const pageOfLevel = (i) => { const w = LEVELS[i] && LEVELS[i].world; return w === 11 ? 4 : w === 10 ? 3 : w >= 9 ? 2 : w >= 5 ? 1 : 0; };
   let mapSelected = -1;
   function renderMapInfo(i) {
     const info = document.getElementById('mapInfo');
@@ -6843,6 +7387,46 @@
       puffs: F.puffs.map(q => ({ x: Math.round(q.x), y: Math.round(q.y), r: Math.round(q.r), c: +q.conc.toFixed(2), att: !!q.attached, s: !!q.sucked })),
       npcs: F.npcs.map(n => ({ k: n.kind, pose: npcPose(n, F.tl), here: n.present, nose: npcNose(n, F.tl) })), hero: heroPoseId(), butt: heroButt(), phase }),
     fset: (o) => { for (const k of Object.keys(o)) F[k] = o[k]; }, fput: (x, y, conc = 1) => { F.puffs.push({ x, y, vx: 0, vy: 0, r: 26, rMax: 60, amount: 10, conc, age: 0, burp: false, attached: false, id: Math.random() }); },
+    city: () => C && ({ tl: +C.tl.toFixed(2), caught: C.caught, seen: cityWatchersAt(C.tl), warn: cityWarnAt(C.tl), dog: dogState(C.tl), guard: guardState(C.tl), called: C.guardCalled,
+      cars: carsAt(C.tl).map(c => ({ k: c.kind, x: Math.round(c.x), look: c.look })), tx: Math.round(targetX), cctv: C.c.cctv ? Math.round(cctvAngle(C.tl)) : null, drone: C.c.drone ? droneState(C.tl) : null,
+      runners: runnersAt(C.tl).map(r => Math.round(r.x)), upright: C.uprightT > 0, bucketHits: C.bucketHits || 0, coins: coinsCollected, hits: streamHits, mess: messCount, wind: Math.round(currentWindX) }),
+    cset: (o) => { for (const k of Object.keys(o)) C[k] = o[k]; },
+    // world 9 test aim: like peeAim, but the arc must clear the sign, the speakers' sides and land in the target
+    cityAim: () => {
+      const t = level.target, hand = getHandPos(), pT = PROJECTILE_TYPES[curProjType()];
+      const sign = C && C.c.sign ? cHit('obstacles6/no-pee-sign', C.c.sign.x, GROUND_Y, false) : null;
+      let best = null;
+      for (let a = 5; a <= 85; a++) for (let pw = 20; pw <= 100; pw += 2) {
+        const r = ((a + drunkAngleOffset()) * Math.PI) / 180, sp = (pw / 100) * pT.maxSpeed;
+        let x = hand.x + 6, y = hand.y, vx = Math.cos(r) * sp * 0.92, vy = -Math.sin(r) * sp * 0.92;
+        let ok = false;
+        for (let k = 0; k < 240; k++) {
+          vx += currentWindX * 0.7 / 60; vy += 920 / 60; x += vx / 60; y += vy / 60;
+          if (x > targetX - t.w / 2 + 12 && x < targetX + t.w / 2 - 12 && y > t.y - 14 && y < t.y + 42) { ok = true; break; }
+          if (sign && inBox(x, y, 14, sign)) break;
+          if (level.obstacles.some(o => x > o.x - 3 && x < o.x + o.w + 3 && y > o.y && y < o.y + o.h)) break;
+          if (y > GROUND_Y || x > WORLD_W) break;
+        }
+        if (ok) { const d = Math.abs(a - 45); if (!best || d < best[2]) best = [a, pw, d]; }
+      }
+      return best;
+    },
+    // is it safe to pee for the next `ahead` seconds?
+    cityClear: (ahead = 0.5) => {
+      if (!C) return true;
+      for (let k = 0; k <= ahead; k += 0.05) {
+        const tl = C.tl + k;
+        if (cityWatchersAt(tl).length) return false;
+        const d = dogState(tl);
+        if (d && d.mode === 'mark') return false;
+        const gs = guardState(tl);
+        if (gs && gs.mode !== 'off' && gs.x < targetX + 120) return false;
+      }
+      return true;
+    },
+    press: () => startAction(),
+    clist: () => cityDrawList().map(i => i.L + ':' + i.t + ':' + (i.id || i.color) + (i.pts ? ':' + i.pts.map(Math.round).join(',') : '')),
+    citySafe: (dt = 0) => C && !cityWatchersAt(C.tl).length && !cityWarnAt(C.tl) && !(dogState(C.tl) && dogState(C.tl).mode === 'mark') && !(guardState(C.tl) && guardState(C.tl).mode !== 'off' && guardState(C.tl).mode !== 'out'),
     fpress: (b) => fartPress(!!b), frelease: () => fartRelease(), ffan: (a, pw) => fartFan(a, pw), fcough: () => fartCough(),
     // a bot that knows the schedule: used by the tests to prove each level can be won
     botTick: (dt = 1 / 60) => fartBotTick(dt),
