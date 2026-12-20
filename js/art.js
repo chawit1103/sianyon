@@ -24,7 +24,9 @@ const Art = (() => {
     'library', 'lift-lobby', 'beach', 'temple', 'songkran', 'floating-market', 'molam', 'toilet-stalls', 'birthday',
     'carwash', 'rooftop', 'mothers-day',
     // art pack v4 (world 7 ghosts)
-    'cemetery', 'abandoned-temple', 'haunted-field', 'canal-house', 'banana-grove']) SCENES[n] = n;
+    'cemetery', 'abandoned-temple', 'haunted-field', 'canal-house', 'banana-grove',
+    // art pack v5 (world 8 silent mission)
+    'condo-lift', 'boardroom', 'yoga-studio', 'cinema', 'van', 'wedding-hall']) SCENES[n] = n;
   // boss night: the canal house with its deeper, mistier sky (mid + floor layers stay the same)
   SCENES['canal-house-deep'] = { far: 'canal-house-deep', base: 'canal-house' };
   const ITEMS = {
@@ -36,7 +38,7 @@ const Art = (() => {
     garland: 'items/garland', tissue: 'items/tissue', cake: 'items/cake', sponge: 'items/sponge',
     wetshirt: 'items/wet-shirt', jasmine: 'items/jasmine-garland',
     orangepeel: 'items/orange-peel', lunchbox: 'items/lunchbox', key: 'items/key', talisman: 'items/talisman',
-    bananabunch: 'items/banana-bunch',
+    bananabunch: 'items/banana-bunch', gas: 'fx/gas-puff1',
   };
   const GOALS = {
     basket: 'goals/basket', trashBin: 'goals/bin', broomBin: 'goals/bucket', toybox: 'goals/box',
@@ -179,6 +181,26 @@ const Art = (() => {
     if (s && typeof s === 'object') return ['scenes/' + s.far + '-far', 'scenes/' + s.base + '-mid', 'scenes/' + s.base + '-floor'];
     return s ? ['scenes/' + s + '-far', 'scenes/' + s + '-mid', 'scenes/' + s + '-floor'] : [];
   }
+  // Art a level needs beyond the shared set: its scene, and for world 8 (mode 'fart') the hero poses,
+  // smell fx, UI and only the people / exhaust of that level (ids are built from the manifest names)
+  const FART_COMMON = ['hero/fart-hold', 'hero/fart-release', 'hero/fart-fan', 'hero/fart-caught', 'hero/burp',
+    'hero/sit-hold', 'hero/sit-release', 'hero/sit-fan', 'hero/sit-caught', 'hero/yoga-dog', 'hero/yoga-lie',
+    'fx/gas-puff1', 'fx/gas-puff2', 'fx/gas-puff3', 'fx/gas-wisp', 'fx/burp-bubble', 'fx/stink-lines',
+    'ui/cover-ding', 'ui/cover-laugh', 'ui/cover-whoosh', 'ui/cover-boom', 'ui/cover-music', 'ui/cover-cough', 'ui/cover-brass',
+    'ui/pressure-frame', 'ui/pressure-fill', 'ui/suspect-eye', 'ui/btn-release', 'ui/btn-cough'];
+  function levelIds(lv) {
+    const ids = sceneIds(lv.scene);
+    if (lv.mode !== 'fart' || !lv.fart) return ids;
+    ids.push(...FART_COMMON);
+    const kinds = new Set(lv.fart.npcs.map(n => n.kind));
+    for (const k of Object.keys(M.sprites)) {
+      const m = /^npc5\/(.+)-[a-z0-9]+$/.exec(k);
+      if (m && kinds.has(m[1])) ids.push(k);
+    }
+    const ex = M.exhausts && M.exhausts[lv.id];
+    if (ex) for (const st of ex.states) ids.push(ex.id + '-' + st);
+    return ids;
+  }
   function sceneLayers(scene) {
     const ids = sceneIds(scene);
     if (!ids.length) return null;
@@ -207,7 +229,7 @@ const Art = (() => {
 
   return {
     load, get, loadMany, sprite, neck, path, url, onLoad, drawAt, unitSize,
-    commonIds, sceneIds, sceneLayers,
+    commonIds, sceneIds, sceneLayers, levelIds, FART_COMMON,
     SCENES, ITEMS, GOALS, GOAL_FRONTS, GOAL_RIM_DY, UI_ITEMS, FACES, NECKS,
     enabled: () => enabled,
   };

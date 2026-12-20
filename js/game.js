@@ -90,7 +90,7 @@
   }
 
   // Transform state (world -> canvas css px)
-  let viewScale = 1, viewOffsetX = 0, viewOffsetY = 0;
+  let viewScale = 1, viewOffsetX = 0, viewOffsetY = 0, hudTopWorld = 0;
 
   // Game state
   let currentLevelIdx = 0;
@@ -171,6 +171,12 @@
     viewScale = Math.min(sx, sy);
     viewOffsetX = (rect.width - WORLD_W * viewScale) / 2;
     viewOffsetY = (rect.height - WORLD_H * viewScale) / 2;
+    // on phones the top bar floats over the stage: world-8 gauges start below it
+    const hdr = document.querySelector('.hud-top');
+    if (hdr) {
+      const hb = hdr.getBoundingClientRect();
+      hudTopWorld = Math.max(0, (hb.bottom - rect.top - viewOffsetY) / viewScale);
+    }
   }
   // iPhone: after rotating, 'resize' can fire before the new layout exists, leaving the stage at the
   // old (portrait) size. Watch the stage box itself and re-measure a few times after rotation.
@@ -283,6 +289,7 @@
     walkerGrab = 0;
     levelLoadTime = time;
     initGhosts();
+    initFart();
     coins = (level.coins || []).map(c => ({ x: c.x, y: c.y, taken: false }));
 
     // Reset obstacles
@@ -309,16 +316,16 @@
     setItemIcon(projIcon, curProjType());
     projName.textContent = pType.name;
     hintChip.textContent = level.hint;
-    canvas.style.cursor = level.mode === 'stream' ? 'crosshair' : '';
+    canvas.style.cursor = level.mode === 'stream' ? 'crosshair' : level.mode === 'fart' ? 'grab' : '';
     btnGo.textContent = 'GO';
     btnGo.classList.remove('stop');
     btnGo.disabled = false;
     resultModal.classList.add('hidden');
     updateEnergyUI();
     updateProjChip();
-    Art.loadMany(Art.sceneIds(level.scene));
+    Art.loadMany(Art.levelIds(level));
     const nxt = LEVELS[currentLevelIdx + 1];
-    if (nxt) setTimeout(() => Art.loadMany(Art.sceneIds(nxt.scene)), 1500);
+    if (nxt) setTimeout(() => Art.loadMany(Art.levelIds(nxt)), 1500);
     if (level.sequence) startUndress();
     if (playingStarted) {
       showToast('💡 ' + level.hint, '', 3.4);
@@ -333,14 +340,14 @@
     3: 'assets/Art/web/ui-scooter.png', 4: 'assets/Art/web/ui-bonus.png',
     5: 'assets/Art/web/ui-world-office.png', 6: 'assets/Art/web/ui-world-travel.png',
     7: 'assets/Art/web/ui-world-chaos.png', 8: 'assets/Art/web/ui-world-pee2.png',
-    9: 'assets/Art/web/ui-world-ghost.png',
+    9: 'assets/Art/web/ui-world-ghost.png', 10: 'assets/Art/web/ui-world-silent.png',
   };
   const STAR_IMG = '<img class="star-ico" src="assets/Art/web/ui-star.png" alt="★" />';
   const EMPTY_IMG = '<img class="star-ico" src="assets/Art/web/ui-empty.png" alt="☆" />';
   function starsHtml(n) { return STAR_IMG.repeat(n) + EMPTY_IMG.repeat(3 - n); }
 
   function songForLevel(lv) {
-    return { 1: 'home', 2: 'chaos', 3: 'outside', 4: 'bonus', 5: 'home', 6: 'outside', 7: 'chaos', 8: 'bonus', 9: 'bonus' }[lv.world] || 'home';
+    return { 1: 'home', 2: 'chaos', 3: 'outside', 4: 'bonus', 5: 'home', 6: 'outside', 7: 'chaos', 8: 'bonus', 9: 'bonus', 10: 'home' }[lv.world] || 'home';
   }
 
   function syncSliderLabels() {
@@ -349,6 +356,13 @@
   }
 
   function updateEnergyUI() {
+    if (level.mode === 'fart' && F) {
+      const q = level.fart.quota;
+      energyLabel.textContent = 'ส่งกลิ่นออก';
+      energyFill.style.width = `${Math.min(100, (F.exported / q) * 100)}%`;
+      energyText.textContent = level.fart.burp ? `${F.exported}/${q} • เรอ ${F.burps}/${level.fart.burp.quota}` : `${F.exported}/${q}`;
+      return;
+    }
     if (level.mode === 'stream') {
       energyLabel.textContent = 'กระเพาะปัสสาวะ';
       const pct = Math.max(0, Math.min(100, energyLeft));
@@ -431,6 +445,7 @@
 
   function startAction() {
     if (phase === 'ended' || phase === 'scold') return;
+    if (level.mode === 'fart') { fartFan(angleDeg, Math.max(0, Math.min(1, (powerPct - 15) / 85))); return; }
 
     if (level.mode === 'stream') {
       if (phase === 'streaming') stopStream();
@@ -627,6 +642,9 @@
       const len = level.sequence.length, need = level.need || len;
       stars = seqLanded >= len ? 3 : seqLanded > need ? 2 : 1;
       if (coinsCollected >= 1 && stars < 3) stars++;
+    } else if (level.mode === 'fart' && F) {
+      // 3 stars: nobody turned round or caught a whiff; 2: suspicion stayed under half
+      stars = F.clean ? 3 : F.maxSusp < 50 ? 2 : 1;
     } else if (level.mode === 'stream') {
       const tidy = level.maxMess ? messCount <= level.maxMess * 0.35 : true;
       stars = energyLeft >= 30 && tidy ? 3 : energyLeft >= 10 || tidy ? 2 : 1;
@@ -644,7 +662,11 @@
     }
 
     const playerName = CharacterStudio.get('player').name;
-    const msgs = [
+    const msgs = level.mode === 'fart' ? [
+      `${playerName} ปล่อยได้เนียนกริบ ไม่มีใครจับได้!`,
+      'กลิ่นออกไปหมดแล้ว ทำหน้าไม่รู้ไม่ชี้ต่อได้เลย',
+      'นินจาสายลม! ระดับตำนานแห่งความเงียบ',
+    ] : [
       `${playerName} โยนโคตรแม่น ขี้เกียจอย่างมีระดับ!`,
       `ลงเป๊ะ! ไม่ต้องลุกเดินให้เมื่อยขา`,
       `ระดับตำนาน! ต่อไปไม่ต้องเดินไปทิ้งแล้ว`,
@@ -657,7 +679,9 @@
       document.getElementById('resultStars').innerHTML = starsHtml(stars);
       document.getElementById('resultRibbon').className = 'result-ribbon good';
       document.getElementById('resultStats').textContent =
-        level.mode === 'stream'
+        level.mode === 'fart' && F
+          ? `ส่งกลิ่นออก ${F.exported}/${level.fart.quota}${level.fart.burp ? ` • เรอ ${F.burps}` : ''} • คนหันมอง ${F.turned} • ได้กลิ่น ${F.sniffed} • สงสัยสูงสุด ${Math.round(F.maxSusp)}%${F.blames ? ` • โยนความผิดให้หมา ${F.blames}` : ''}`
+          : level.mode === 'stream'
           ? `ฉี่เหลือ ${Math.round(Math.max(0, energyLeft))}% • เลอะพื้น ${messCount} หยด • เหรียญ ${coinsCollected}/${coins.length}`
           : level.sequence
           ? `ลงตะกร้า ${seqLanded}/${level.sequence.length} ชิ้น • เหรียญ ${coinsCollected}/${coins.length}`
@@ -829,6 +853,8 @@
 
     updateV3Mechanics(dt);
     updateGhosts(dt);
+    updateFart(dt);
+    if (F && pull.active) updateFanPreview();
 
     // Fan oscillation
     if (level.fan) {
@@ -3901,6 +3927,934 @@
     return { x: g.x - w / 2 - 20, y: g.y - h - 40, w: w + 40, h: h + 50 };
   }
 
+  // =====================================================================
+  // ====  World 8 "ภารกิจเงียบกริบ": mode 'fart' (art pack v5)  ====
+  // =====================================================================
+  // Pressure builds by itself. Hold the release button to let it out: a tap is silent but leaves a strong
+  // smell, a longer hold is louder (short / long) and must happen while a noise covers it. Each release makes
+  // one smell puff that drifts with the room air; drag back like the slingshot to fan the puffs near the hero,
+  // and get them into the exhaust (door / window / fan / grille) without reaching anyone's nose.
+  const FART_EX = (window.ART_MANIFEST && window.ART_MANIFEST.exhausts) || {};
+  const COVER_TEXT = {
+    ding: 'ลิฟต์ดังติ๊ง!', laugh: 'ทุกคนหัวเราะ!', whoosh: 'เสียงฟู่!', boom: 'ตูม! ระเบิด',
+    music: 'เพลงดัง!', brass: 'แตรวงมา!', cough: 'แค่กๆ',
+  };
+  const FART_TAP = 0.3, FART_LONG = 0.9; // hold seconds: < tap = silent, < long = short sound, else long sound
+  let F = null;
+  const isFart = () => !!(level && level.mode === 'fart' && level.fart);
+
+  function fSpr(id) { return (window.ART_MANIFEST && window.ART_MANIFEST.sprites[id]) || null; }
+  function fSize(id) { const s = fSpr(id); return s && s.pixels ? [s.pixels[0] / 2, s.pixels[1] / 2] : [100, 100]; }
+  function fPoint(id, key, x, base, flip) {
+    // a manifest point ([u, v] of the image) for a sprite anchored bottom-centre at (x, base)
+    const s = fSpr(id), p = s && s[key];
+    const [w, h] = fSize(id);
+    if (!p) return { x, y: base - h * 0.5 };
+    return { x: x - w / 2 + (flip ? 1 - p[0] : p[0]) * w, y: base - h + p[1] * h };
+  }
+
+  function initFart() {
+    F = null;
+    const fb = document.getElementById('fartControls');
+    if (!isFart()) {
+      if (fb) fb.classList.add('hidden');
+      document.body.classList.remove('fart-mode');
+      return;
+    }
+    const c = level.fart;
+    const ex = FART_EX[level.id] || { id: 'goals5/window-prop', rect2x: [1980, 260, 320, 500], intake: [0.4, 0.7, 0.2], hasClosed: false, states: ['idle', 'rim', 'win'] };
+    const [L, T, W, H] = ex.rect2x.map(v => v / 2);
+    F = {
+      c, tl: 0,
+      pressure: c.startPressure != null ? c.startPressure : 30,
+      burp: c.burp ? c.burp.start : 0,
+      susp: 0, maxSusp: 0, clean: true, turned: 0, sniffed: 0,
+      released: 0, exported: 0, burps: 0, lost: 0,
+      puffs: [], rel: null, fanT: 0, poseT: 0, pose: null, caught: false,
+      ex: {
+        id: ex.id, x: L, y: T, w: W, h: H, states: ex.states || [],
+        ix: L + ex.intake[0] * W, iy: T + ex.intake[1] * H, ir: ex.intake[2] * Math.min(W, H),
+        hasClosed: !!ex.hasClosed, rimT: 0, spin: 0,
+      },
+      npcs: c.npcs.map((n, i) => ({
+        ...n, i, react: null, reactT: 0, smellCd: 0, lineT: 0, present: true, x: n.x, dir: 1, scoot: 0,
+      })),
+      coughsLeft: c.cough || 0, coughAt: [], extraCovers: [], blameT: 0, blames: 0,
+      warned: '', lastCoverKey: '', brakeDone: -1, toastCd: 0, wasOpen: false, enteredStop: -1,
+      shineCaught: false, fanPreview: null,
+    };
+    if (fb) {
+      fb.classList.remove('hidden');
+      document.getElementById('btnBurp').classList.toggle('hidden', !c.burp);
+      document.getElementById('btnCough').classList.toggle('hidden', !c.cough);
+    }
+    document.body.classList.add('fart-mode');
+    updateFartButtons();
+  }
+
+  // ---------- schedules (pure functions of level time, so the aim preview and tests can look ahead) ----------
+  function cyc(tl, d) { // [inside window?, seconds into window, window index]
+    if (tl < d.at) return [false, 0, -1];
+    const k = Math.floor((tl - d.at) / d.period);
+    const u = tl - d.at - k * d.period;
+    return [u < d.dur, u, k];
+  }
+  function fartPoseScript(tl) { // yoga class pose at this time
+    const p = F.c.poses;
+    if (!p) return null;
+    const u = tl % p.period;
+    let cur = p.seq[0][1];
+    for (const [t0, name] of p.seq) if (u >= t0) cur = name;
+    return cur;
+  }
+  function movieState(tl) { // cinema: what is on screen
+    const m = F.c.movie;
+    if (!m) return null;
+    const u = tl % m.period;
+    for (const b of m.booms) if (u >= b && u < b + m.boomDur) return 'boom';
+    for (const [a, b] of m.popcorn) if (u >= a && u < b) return 'popcorn';
+    for (const [a, b] of m.cry) if (u >= a && u < b) return 'cry';
+    return 'calm';
+  }
+  function usherState(tl) { // cinema usher: {x, mode: off|in|shine|out}
+    const u = F.c.ushers;
+    if (!u) return null;
+    if (tl < u.at) return { x: 1260, mode: 'off' };
+    const k = (tl - u.at) % u.period;
+    const sx = 1260, stop = u.stopX;
+    if (k < u.walkIn) return { x: sx + (stop - sx) * (k / u.walkIn), mode: 'in' };
+    if (k < u.walkIn + u.shine) return { x: stop, mode: 'shine' };
+    if (k < u.walkIn + u.shine + u.walkOut) return { x: stop + (sx - stop) * ((k - u.walkIn - u.shine) / u.walkOut), mode: 'out' };
+    return { x: sx, mode: 'off' };
+  }
+  // all noise windows active at tl (periodic ones, the movie, coughs)
+  function coversAt(tl) {
+    const out = [];
+    for (const cv of F.c.covers || []) {
+      const [on, u] = cyc(tl, cv);
+      if (on) out.push({ kind: cv.kind, level: cv.level, left: cv.dur - u });
+    }
+    const m = F.c.movie;
+    if (m) {
+      const u = tl % m.period;
+      for (const b of m.booms) if (u >= b && u < b + m.boomDur) out.push({ kind: 'boom', level: 'full', left: b + m.boomDur - u });
+      for (const [a, b] of m.popcorn) if (u >= a && u < b) out.push({ kind: 'laugh', level: 'short', left: b - u, popcorn: true });
+    }
+    for (const e of F.extraCovers) if (tl >= e.t0 && tl < e.t1) out.push({ kind: e.kind, level: 'full', left: e.t1 - tl });
+    return out;
+  }
+  // upcoming noise windows within `ahead` seconds: [{kind, start, end, level}]
+  function coversAhead(tl, ahead) {
+    const out = [];
+    for (const cv of F.c.covers || []) {
+      let k = Math.max(0, Math.floor((tl - cv.at) / cv.period));
+      for (; ; k++) {
+        const s = cv.at + k * cv.period;
+        if (s > tl + ahead) break;
+        if (s + cv.dur > tl) out.push({ kind: cv.kind, start: s, end: s + cv.dur, level: cv.level });
+      }
+    }
+    const m = F.c.movie;
+    if (m) {
+      const base = Math.floor(tl / m.period) * m.period;
+      for (const off of [base - m.period, base, base + m.period]) {
+        for (const b of m.booms) { const s = off + b; if (s < tl + ahead && s + m.boomDur > tl) out.push({ kind: 'boom', start: s, end: s + m.boomDur, level: 'full' }); }
+        for (const [a, b] of m.popcorn) { const s = off + a; if (s < tl + ahead && off + b > tl) out.push({ kind: 'laugh', start: s, end: off + b, level: 'short', popcorn: true }); }
+        for (const [a, b] of m.cry) { const s = off + a; if (s < tl + ahead && off + b > tl) out.push({ kind: 'cry', start: s, end: off + b, level: 'none' }); }
+      }
+    }
+    for (const e of F.extraCovers) if (e.t1 > tl) out.push({ kind: e.kind, start: e.t0, end: e.t1, level: 'full' });
+    return out.sort((a, b) => a.start - b.start);
+  }
+  function exOpenAt(tl) {
+    if (!F.ex.hasClosed) return true;
+    const d = F.c.door;
+    if (!d) return true;
+    return cyc(tl, d)[0];
+  }
+  function flowAt(x, y, tl) {
+    const fl = F.c.flow || {};
+    let vx = fl.vx || 0, vy = fl.vy || 0;
+    for (const r of fl.rects || []) if (x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3]) { vx += r[4]; vy += r[5]; }
+    return { vx, vy };
+  }
+  // one physics step for a smell puff (shared by the game, the aim preview and tests)
+  function puffStep(p, tl, dt) {
+    const fl = flowAt(p.x, p.y, tl);
+    const rise = p.burp ? 46 : (F.c.rise != null ? F.c.rise : 9);
+    const k = 0.75;
+    p.vx += (fl.vx - p.vx) * k * dt;
+    p.vy += (fl.vy - rise - p.vy) * k * dt;
+    if (exOpenAt(tl) && !p.burp) {
+      const dx = F.ex.ix - p.x, dy = F.ex.iy - p.y, d = Math.hypot(dx, dy) || 1;
+      const R = F.c.suckRange || 180;
+      if (d < R) { const a = (F.c.suck || 250) * (1 - d / R) + 40; p.vx += (dx / d) * a * dt; p.vy += (dy / d) * a * dt; }
+    }
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    const top = (F.c.ceil || 60) + p.r * 0.5, bot = (F.c.floor || GROUND_Y) - p.r * 0.35;
+    if (p.y < top) { p.y = top; p.vy = Math.abs(p.vy) * 0.3; }
+    if (p.y > bot) { p.y = bot; p.vy = -Math.abs(p.vy) * 0.3; }
+    if (p.x < 14 + p.r * 0.4) { p.x = 14 + p.r * 0.4; p.vx = Math.abs(p.vx) * 0.3; }
+    if (p.x > WORLD_W - 10 - p.r * 0.4) { p.x = WORLD_W - 10 - p.r * 0.4; p.vx = -Math.abs(p.vx) * 0.3; }
+    p.age += dt;
+    p.r = Math.min(p.rMax, p.r + 1.2 * dt);
+    p.conc -= (p.burp ? 0.09 : 0.032) * dt;
+  }
+  function puffCaught(p, tl) {
+    if (p.burp || !exOpenAt(tl)) return false;
+    return Math.hypot(p.x - F.ex.ix, p.y - F.ex.iy) < F.ex.ir + p.r * 0.55;
+  }
+
+  // ---------- people ----------
+  function npcPose(n, tl) {
+    if (n.react && n.reactT > 0) return n.react;
+    const sc = F.c.script;
+    if (n.rider && !n.present) return null;
+    if (sc === 'boardroom') {
+      const j = F.c.joke && cyc(tl, F.c.joke)[0];
+      if (n.boss) return j ? 'joke' : 'idle';
+      return j ? 'laugh' : 'idle';
+    }
+    if (sc === 'yoga') {
+      const p = fartPoseScript(tl);
+      if (n.teacher) return p === 'exhale' ? 'exhale' : Math.floor(tl * 2.4) % 2 ? 'walk1' : 'walk2';
+      return p === 'dog' ? 'dog' : p === 'lie' ? 'lie' : p === 'exhale' ? 'exhale' : 'idle';
+    }
+    if (sc === 'cinema') {
+      if (n.usher) { const u = usherState(tl); return u.mode === 'shine' ? 'shine' : u.mode === 'off' ? null : Math.floor(tl * 3) % 2 ? 'walk1' : 'walk2'; }
+      const m = movieState(tl);
+      return m === 'popcorn' ? 'popcorn' : m === 'cry' ? 'cry' : 'idle';
+    }
+    if (sc === 'van') {
+      if (n.asleep) return 'sleep';
+      if (n.driver) return cyc(tl, F.c.covers[0])[0] ? 'sing' : 'idle';
+      return 'idle';
+    }
+    if (sc === 'wedding') {
+      if (n.chairman) return F.c.pause && cyc(tl, F.c.pause)[0] ? 'pause' : 'speak';
+      if (n.scoot > 0) return 'scoot';
+      const br = (F.c.covers || []).find(c => c.kind === 'brass');
+      return br && cyc(tl, br)[0] ? 'clap' : 'idle';
+    }
+    return 'idle';
+  }
+  function npcX(n, tl) {
+    if (n.walk) { // patrol back and forth
+      const span = n.walk[1] - n.walk[0], per = (span * 2) / n.speed;
+      const u = ((tl * n.speed) % (span * 2) + span * 2) % (span * 2);
+      void per;
+      return u < span ? n.walk[0] + u : n.walk[1] - (u - span);
+    }
+    if (n.usher) return usherState(tl).x;
+    return n.x;
+  }
+  function npcFlip(n, tl) {
+    if (n.walk) { const span = n.walk[1] - n.walk[0]; const u = ((tl * n.speed) % (span * 2) + span * 2) % (span * 2); return u >= span; }
+    if (n.usher) return usherState(tl).mode === 'in'; // walk frames face right; the torch pose already faces left
+    return false;
+  }
+  function npcId(n, pose) { return 'npc5/' + n.kind + '-' + pose; }
+  function npcNose(n, tl, pose) {
+    pose = pose || npcPose(n, tl);
+    if (!pose) return null;
+    const flip = npcFlip(n, tl);
+    return fPoint(npcId(n, pose), 'nose', npcX(n, tl), n.base, flip);
+  }
+  function npcHears(n) { return n.present && !n.asleep && !n.dog; }
+
+  // ---------- hero ----------
+  function heroSet() { return F.c.hero.set; }
+  function heroPoseId() {
+    const set = heroSet();
+    const tl = F.tl;
+    if (set === 'yoga') {
+      const p = fartPoseScript(tl);
+      if (F.pose !== 'caught' && (p === 'dog' || p === 'lie')) return 'hero/yoga-' + p;
+    }
+    const pre = set === 'sit' ? 'hero/sit-' : 'hero/fart-';
+    if (F.pose === 'caught' || F.caught) return pre + 'caught';
+    if (F.rel && F.rel.burp) return set === 'sit' ? 'hero/sit-hold' : 'hero/burp';
+    if (F.pose === 'fan' && F.poseT > 0) return pre + 'fan';
+    if (F.rel) return pre + 'release';
+    if (F.pressure >= 50 || (F.c.burp && F.burp >= 60)) return pre + 'hold';
+    return pre + 'release';
+  }
+  function heroButt() {
+    const id = heroPoseId();
+    return fPoint(id, 'butt', F.c.hero.x, F.c.hero.base, false);
+  }
+  function heroMouth() { return fPoint('hero/burp', 'mouth', F.c.hero.x, F.c.hero.base, false); }
+  function heroHand() { // where the fanning starts
+    const set = heroSet();
+    if (set === 'sit') return { x: F.c.hero.x + 36, y: F.c.hero.base - 70 };
+    if (set === 'yoga') { const b = heroButt(); return { x: b.x + 30, y: b.y - 10 }; }
+    return { x: F.c.hero.x + 40, y: F.c.hero.base - 120 };
+  }
+
+  // ---------- player actions ----------
+  function fartPress(burp = false) {
+    if (!isFart() || !F || phase === 'ended' || F.rel || fartPaused()) return;
+    SoundFX.unlock();
+    tutorialSeen = true;
+    if (burp) {
+      if (!F.c.burp || F.burp < 4) { showToast('ยังไม่มีลมจะเรอ', '', 0.8); return; }
+    } else if (F.pressure < 4) { showToast('ยังไม่ปวด... รอก่อน', '', 0.8); return; }
+    const at = burp ? heroMouth() : heroButt();
+    const p = { x: at.x, y: at.y, vx: 0, vy: 0, r: 12, rMax: burp ? 40 : 64, amount: 0, conc: 1, age: 0, burp, attached: true, id: Math.random() };
+    F.puffs.push(p);
+    F.rel = { t: 0, burp, puff: p, tier: burp ? 'short' : 'silent', heard: false, soundT: 0 };
+    // a press always lets a little out at once (a tap is never empty)
+    fartFlow(burp ? 6 : 7);
+    if (burp) SoundFX.burp(); else SoundFX.fartTap();
+    updateFartButtons();
+  }
+  function fartFlow(amt) {
+    const r = F.rel;
+    if (!r) return;
+    const src = r.burp ? 'burp' : 'pressure';
+    const a = Math.min(F[src], amt);
+    F[src] -= a;
+    r.puff.amount += a;
+    const p = r.puff;
+    p.r = Math.min(p.rMax, 12 + p.amount * (r.burp ? 0.9 : 0.8));
+    p.conc = r.burp ? 0.35 : Math.max(0.42, Math.min(1, 1.15 - p.amount / 70));
+  }
+  function fartRelease() {
+    const r = F && F.rel;
+    if (!r) return;
+    const p = r.puff;
+    p.attached = false;
+    p.vx = r.burp ? 10 : 22;
+    p.vy = r.burp ? -40 : -6;
+    if (r.burp) F.burps++;
+    else F.released++;
+    F.rel = null;
+    F.pose = null;
+    updateEnergyUI();
+    updateFartButtons();
+  }
+  function fartFan(angle, power) {
+    if (!isFart() || !F || phase === 'ended' || fartPaused()) return false;
+    if (F.fanT > 0) return false;
+    const h = heroHand();
+    const rad = (angle * Math.PI) / 180;
+    const sp = 140 + power * 560;
+    let n = 0;
+    for (const p of F.puffs) {
+      if (p.attached || p.gone || p.sucked) continue;
+      const d = Math.hypot(p.x - h.x, p.y - h.y);
+      if (d > 300) continue;
+      const k = d < 160 ? 1 : 1 - (d - 160) / 220;
+      p.vx = p.vx * (1 - k) + Math.cos(rad) * sp * k;
+      p.vy = p.vy * (1 - k) - Math.sin(rad) * sp * k;
+      n++;
+    }
+    F.fanT = 0.35;
+    F.pose = 'fan'; F.poseT = 0.5;
+    SoundFX.whoosh();
+    if (!n && F.toastCd <= 0) { showToast('🖐️ โบกได้เฉพาะกลิ่นที่อยู่ใกล้ตัว', '', 1.0); F.toastCd = 2; }
+    return n > 0;
+  }
+  function fartCough() {
+    if (!isFart() || !F || phase === 'ended' || F.coughsLeft <= 0 || fartPaused()) return;
+    F.coughsLeft--;
+    F.extraCovers.push({ kind: 'cough', t0: F.tl, t1: F.tl + 1.3 });
+    SoundFX.cough();
+    F.coughAt.push(F.tl);
+    const recent = F.coughAt.filter(t => F.tl - t < 6).length;
+    addSusp(recent >= 2 ? 10 : 4, null);
+    if (recent >= 2) {
+      for (const n of F.npcs) if (!n.chairman) n.scoot = 2.6;
+      showToast('😷 ไอบ่อยไป แขกเขยิบหนีแล้ว', 'danger', 1.4);
+    } else showToast('😷 แค่กๆ (ไอกลบ)', '', 1.0);
+    updateFartButtons();
+  }
+  function updateFartButtons() {
+    const rb = document.getElementById('btnRelease'), bb = document.getElementById('btnBurp'), cb = document.getElementById('btnCough');
+    if (!rb) return;
+    const hold = F && F.rel;
+    rb.classList.toggle('holding', !!(hold && !hold.burp));
+    if (bb) bb.classList.toggle('holding', !!(hold && hold.burp));
+    if (cb) {
+      const sp = cb.querySelector('span');
+      if (sp) sp.textContent = `ไอ ×${F ? F.coughsLeft : 0}`;
+      cb.disabled = !F || F.coughsLeft <= 0;
+    }
+  }
+
+  function addSusp(v, who) {
+    if (v <= 0) return;
+    F.susp = Math.min(100, F.susp + v);
+    F.maxSusp = Math.max(F.maxSusp, F.susp);
+    void who;
+  }
+  function npcReact(n, pose, dur) {
+    if (!n.present) return;
+    const id = npcId(n, pose);
+    if (!fSpr(id)) pose = n.dog ? 'blamed' : n.asleep ? 'sniff' : 'turn';
+    n.react = pose; n.reactT = dur;
+  }
+  function fartHeard(tier) {
+    // everyone awake turns to look; the louder, the worse
+    const loud = tier === 'long' ? 34 : 22;
+    let mul = 1;
+    if (F.c.pause && cyc(F.tl, F.c.pause)[0]) mul = 1.6;
+    if (movieState(F.tl) === 'cry') mul = 1.4;
+    let any = false;
+    for (const n of F.npcs) if (npcHears(n) && npcPose(n, F.tl)) { npcReact(n, 'turn', 2.4); any = true; }
+    if (!any) return;
+    F.clean = false; F.turned++;
+    addSusp(loud * mul, null);
+    F.pose = 'caught'; F.poseT = 0.9;
+    shakeMag = 6;
+    SoundFX.gasp();
+    showToast(tier === 'long' ? '💨 ปู้ดดด! ทุกคนหันมามอง' : '💨 ปู้ด! มีคนได้ยิน', 'danger', 1.3);
+  }
+  function fartFail(emoji, title, msg) {
+    if (phase === 'ended') return;
+    F.caught = true; F.failWhy = title;
+    if (F.rel) { F.rel.puff.attached = false; F.rel = null; }
+    for (const n of F.npcs) if (n.present && !n.dog && !(n.reactT > 50)) npcReact(n, 'turn', 99);
+    updateFartButtons();
+    triggerFail(emoji, title, msg);
+  }
+
+  function fartPaused() {
+    if (!playingStarted || document.hidden) return true;
+    if (!titleOverlay.classList.contains('hidden') || !levelsModal.classList.contains('hidden')) return true;
+    const cm = document.getElementById('characterModal');
+    return !!(cm && !cm.classList.contains('hidden'));
+  }
+
+  function updateFart(dt) {
+    if (!isFart() || !F) return;
+    if (phase === 'ended') { // keep puffs drifting after the end
+      for (const p of F.puffs) if (!p.attached && !p.sucked) puffStep(p, F.tl, dt);
+      for (const n of F.npcs) if (n.reactT > 0 && n.reactT < 90) n.reactT -= dt;
+      F.ex.rimT = Math.max(0, F.ex.rimT - dt);
+      return;
+    }
+    if (fartPaused()) return;
+    F.tl += dt;
+    const tl = F.tl, c = F.c;
+    if (F.toastCd > 0) F.toastCd -= dt;
+    if (F.fanT > 0) F.fanT -= dt;
+    if (F.poseT > 0) { F.poseT -= dt; if (F.poseT <= 0) F.pose = null; }
+    F.ex.rimT = Math.max(0, F.ex.rimT - dt);
+    F.ex.spin += dt;
+    if (F.blameT > 0) F.blameT -= dt;
+    F.extraCovers = F.extraCovers.filter(e => e.t1 > tl - 1);
+
+    // pressure
+    let mul = 1;
+    if (c.script === 'yoga') { const p = fartPoseScript(tl); mul = p === 'dog' ? 2 : p === 'lie' ? 0.5 : 1; }
+    if (!F.rel || F.rel.burp) F.pressure += c.rate * mul * dt;
+    // the burps only build up until the level's burps are done
+    if (c.burp && !(F.rel && F.rel.burp) && F.burps < c.burp.quota) F.burp += c.burp.rate * dt;
+    if (F.pressure >= 100) {
+      F.pressure = 100;
+      SoundFX.fartLoud(1.4);
+      fartFail('💨', 'ปู้ดดดดลั่น!', 'กลั้นไม่ไหวแล้ว... ทุกคนหันมามองเป็นตาเดียว ลองปล่อยทีละนิดตอนมีเสียงกลบ');
+      return;
+    }
+    if (c.burp && F.burp >= 100) {
+      F.burp = 100;
+      SoundFX.burp(true);
+      fartFail('🫧', 'เอิ๊ก! เรอลั่นงาน', 'อั้นเรอนานเกินไป ปล่อยเรอตอนแตรวงหรือพลุดังนะ');
+      return;
+    }
+
+    // holding the release button
+    const covers = coversAt(tl);
+    if (F.rel) {
+      const r = F.rel;
+      r.t += dt;
+      fartFlow((r.burp ? 30 : 36) * dt);
+      const at = r.burp ? heroMouth() : heroButt();
+      r.puff.x = at.x + (r.burp ? 6 : -4); r.puff.y = at.y - r.puff.r * 0.2;
+      if (!r.burp) r.tier = r.t < FART_TAP ? 'silent' : r.t < FART_LONG ? 'short' : 'long';
+      if (r.tier !== 'silent') {
+        r.soundT -= dt;
+        if (r.soundT <= 0) { r.soundT = 0.16; if (r.burp) SoundFX.burp(); else SoundFX.fartLoud(r.tier === 'long' ? 0.3 : 0.2); }
+        const covered = covers.some(cv => cv.level === 'full' || (cv.level === 'short' && r.tier === 'short'));
+        if (!covered && r.heard !== r.tier) {
+          const first = !r.heard;
+          r.heard = r.tier;
+          if (first) fartHeard(r.tier);
+          else { addSusp(14, null); showToast('💨 ปู้ดดยาวเกินไป!', 'danger', 1.0); }
+        }
+      }
+      // cinema: the usher's torch catches you letting it out
+      if (c.script === 'cinema' && usherState(tl).mode === 'shine') {
+        F.pose = 'caught';
+        fartFail('🔦', 'โดนไฟฉายส่องคาเก้าอี้!', 'พนักงานส่องไฟมาเจอตอนกำลังปล่อยพอดี รอให้ไฟฉายไปก่อนค่อยปล่อย');
+        return;
+      }
+      if ((r.burp ? F.burp : F.pressure) <= 0.5) fartRelease();
+    }
+
+    // cinema warning: torch coming
+    if (c.script === 'cinema') {
+      const u = usherState(tl);
+      const k = Math.floor((tl - c.ushers.at) / c.ushers.period);
+      if (u.mode === 'in' && F.warnT !== k) { F.warnT = k; showToast('🔦 พนักงานถือไฟฉายมาแล้ว! อย่าเพิ่งปล่อย', 'danger', 1.6); }
+    }
+    // van: brakes throw the smell forward (warned one second before)
+    if (c.brake) {
+      const b = c.brake;
+      const kNext = tl < b.at ? 0 : Math.floor((tl - b.at) / b.period) + 1;
+      if (b.at + kNext * b.period - tl <= 1 && F.warnB !== kNext) {
+        F.warnB = kNext; showToast('⚠️ รถจะเบรก! กลิ่นจะพุ่งไปข้างหน้า', 'danger', 1.2);
+      }
+      if (tl >= b.at) {
+        const k = Math.floor((tl - b.at) / b.period);
+        if (F.brakeDone !== k) {
+          F.brakeDone = k;
+          for (const p of F.puffs) if (!p.attached && !p.sucked) p.vx -= b.kick;
+          shakeMag = 9; SoundFX.brake();
+        }
+      }
+    }
+    // lift: the rider gets off at the 2nd stop, back on at the 3rd, and so on
+    if (c.script === 'lift') {
+      const d = c.door;
+      const k = tl < d.at + 0.8 ? -1 : Math.floor((tl - d.at - 0.8) / d.period);
+      const want = k < 1 || k % 2 === 0;
+      const rider = F.npcs.find(n => n.rider);
+      if (rider && rider.present !== want) {
+        rider.present = want;
+        rider.react = null; rider.reactT = 0;
+        if (want) { // a fresh nose steps in and takes a deep breath
+          const ns = npcNose(rider, tl);
+          for (const p of F.puffs) if (!p.attached && !p.sucked && p.conc > 0.12 && ns && Math.hypot(p.x - ns.x, p.y - ns.y) < 260) { smellBy(rider, p, 1.4); break; }
+        }
+      }
+    }
+    // exhaust open / close sounds
+    const open = exOpenAt(tl);
+    if (open !== F.wasOpen) { F.wasOpen = open; if (F.ex.hasClosed) SoundFX.door(open); }
+
+    // covers: sound + one-second warning
+    const ahead = coversAhead(tl, 1.05).filter(cv => cv.level !== 'none');
+    const next = ahead.find(cv => cv.start > tl);
+    const key = next ? next.kind + Math.round(next.start * 10) : '';
+    if (next && key !== F.lastCoverKey && next.start - tl <= 1.0) { F.lastCoverKey = key; SoundFX.coverWarn(); }
+    for (const cv of covers) {
+      const k2 = 'on' + cv.kind + Math.round((tl + cv.left) * 10);
+      if (F['snd' + cv.kind] !== k2) { F['snd' + cv.kind] = k2; SoundFX.cover(cv.popcorn ? 'popcorn' : cv.kind); }
+    }
+
+    // puffs
+    for (const p of F.puffs) {
+      if (p.gone) continue;
+      if (p.sucked) { p.suckT += dt; if (p.suckT > 0.55) p.gone = true; continue; }
+      if (p.attached) continue;
+      puffStep(p, tl, dt);
+      if (puffCaught(p, tl)) {
+        p.sucked = true; p.suckT = 0; p.sx = p.x; p.sy = p.y;
+        F.exported++; F.ex.rimT = 0.6;
+        SoundFX.slurp();
+        fxEvent('basket', F.ex.ix, F.ex.iy);
+        updateEnergyUI();
+        if (F.exported < c.quota) showToast(`🌬️ กลิ่นออกไปแล้ว ${F.exported}/${c.quota}`, 'good', 1.0);
+        continue;
+      }
+      if (p.conc <= 0.06) { p.gone = true; if (!p.burp) F.lost++; continue; }
+      // noses
+      for (const n of F.npcs) {
+        if (!n.present || n.smellCd > 0) continue;
+        const ns = npcNose(n, tl);
+        if (!ns) continue;
+        if (Math.hypot(p.x - ns.x, p.y - ns.y) < p.r * 0.55 + 12 && p.conc > 0.1) smellBy(n, p, 1);
+        if (phase === 'ended') return;
+      }
+    }
+    F.puffs = F.puffs.filter(p => !p.gone);
+    for (const n of F.npcs) {
+      if (n.smellCd > 0) n.smellCd -= dt;
+      if (n.reactT > 0) { n.reactT -= dt; if (n.reactT <= 0) n.react = null; }
+      if (n.lineT > 0) n.lineT -= dt;
+      if (n.scoot > 0) n.scoot -= dt;
+    }
+    if (F.susp > 0) F.susp = Math.max(0, F.susp - 1.3 * dt);
+    if (F.susp >= 100) {
+      fartFail('👀', 'ใครตด!?', 'ทุกคนสงสัยจนหันมามองพร้อมกัน... ลองปล่อยตอนมีเสียงกลบและโบกกลิ่นออกให้ไวขึ้น');
+      return;
+    }
+    // win: every puff out (and the burps done)
+    if (F.exported >= c.quota && (!c.burp || F.burps >= c.burp.quota) && !F.rel) {
+      F.ex.rimT = 0;
+      triggerWin(F.clean ? 'ภารกิจเงียบกริบ! ไม่มีใครรู้เลย' : 'รอดไปได้... แบบเฉียดฉิว');
+    }
+  }
+  function smellBy(n, p, mul) {
+    const tl = F.tl;
+    n.smellCd = 2.2; n.lineT = 1.4;
+    const conc = p.conc;
+    p.conc *= 0.65;
+    SoundFX.sniff();
+    if (n.dog) { // the dog sniffs... and everyone blames the dog
+      npcReact(n, 'sniff', 1.0);
+      setTimeout(() => { if (F && F.npcs.includes(n) && phase !== 'ended') npcReact(n, 'blamed', 3.2); }, 900);
+      if (F.blameT <= 0) {
+        F.blameT = 4.2; F.blames++; coinsCollected++;
+        showToast('🐶 ทุกคนหันไปมองหมาแทน! โบนัสโยนความผิด', 'good', 1.8);
+        SoundFX.coin();
+      }
+      return;
+    }
+    if (F.blameT > 0) { npcReact(n, 'sniff', 1.4); return; } // it was the dog, surely
+    npcReact(n, 'sniff', 1.4);
+    setTimeout(() => { if (F && F.npcs.includes(n) && phase !== 'ended' && n.react === 'sniff') npcReact(n, 'turn', 1.6); }, 1400);
+    F.clean = false; F.sniffed++;
+    if (n.boss) {
+      npcReact(n, 'stop', 99);
+      fartFail('😤', 'หัวหน้าได้กลิ่น!', 'หัวหน้าหยุดพรีเซนต์แล้วหันมามองคุณ... ต้องโบกกลิ่นข้ามหัวหน้าไปที่หน้าต่างนะ');
+      return;
+    }
+    const sens = (n.asleep ? 0.5 : 1) * (F.c.movie && movieState(tl) === 'cry' ? 1.3 : 1);
+    addSusp(16 * conc * sens * mul, n);
+    if (F.toastCd <= 0) { showToast('👃 มีคนได้กลิ่นแล้ว!', 'danger', 1.1); F.toastCd = 1.5; }
+  }
+
+  // ---------- drawing: one list for both renderers ----------
+  // items: {L: layer 0 world | 1 puffs | 2 fx | 3 ui, t: 'img'|'poly'|'rect'|'circle'|'dots', ...}
+  function fartDrawList() {
+    const out = [];
+    if (!F) return out;
+    const tl = F.tl, c = F.c;
+    const img = (L, id, x, y, w, h, o = {}) => out.push({ L, t: 'img', id, x, y, w, h, ax: o.ax ?? 0.5, ay: o.ay ?? 1, flip: !!o.flip, alpha: o.alpha ?? 1, rot: o.rot || 0, crop: o.crop });
+    // exhaust
+    const ex = F.ex;
+    let st = 'idle';
+    if (phase === 'ended' && playerEmotion === 'win') st = 'win';
+    else if (ex.hasClosed && !exOpenAt(tl)) st = 'closed';
+    else if (ex.rimT > 0) st = 'rim';
+    else if (ex.states.includes('idle2') && Math.floor(ex.spin * 8) % 2) st = 'idle2';
+    img(0, ex.id + '-' + st, ex.x, ex.y, ex.w, ex.h, { ax: 0, ay: 0 });
+    // people (back to front), then the hero
+    const actors = F.npcs.filter(n => n.present).map(n => ({ n, base: n.base, pose: npcPose(n, tl) })).filter(a => a.pose);
+    actors.sort((a, b) => a.base - b.base || (a.n.dog ? 1 : 0) - (b.n.dog ? 1 : 0));
+    const heroId = heroPoseId();
+    const [hw, hh] = fSize(heroId);
+    let heroDrawn = false;
+    const drawHero = () => {
+      heroDrawn = true;
+      const squash = F.rel && !F.rel.burp ? 1 + Math.sin(tl * 30) * 0.015 : 1;
+      img(0, heroId, c.hero.x, c.hero.base, hw * (2 - squash), hh * squash);
+    };
+    for (const a of actors) {
+      if (!heroDrawn && a.base > c.hero.base + (c.hero.set === 'sit' ? 0 : 1)) drawHero();
+      const n = a.n, id = npcId(n, a.pose), [w, h] = fSize(id), flip = npcFlip(n, tl);
+      const x = npcX(n, tl) + (a.pose === 'scoot' ? 10 : 0);
+      img(0, id, x, n.base, w, h, { flip });
+      if (n.lineT > 0) {
+        const ns = npcNose(n, tl, a.pose);
+        if (ns) img(2, 'fx/stink-lines', ns.x + (flip ? 14 : -14) + Math.sin(tl * 9) * 2, ns.y - 18, 22, 33, { ay: 0.5, alpha: Math.min(1, n.lineT * 1.5) });
+      }
+      if (n.react === 'turn' && !n.dog) img(3, 'ui/suspect-eye', x, n.base - h - 8 + Math.sin(tl * 6) * 2, 34, 34, { ay: 1 });
+    }
+    if (!heroDrawn) drawHero();
+    // torch beam (cinema)
+    if (c.script === 'cinema') {
+      const u = usherState(tl);
+      if (u.mode === 'shine') {
+        // the beam starts at the torch lens (left edge of usher-shine, 42% down)
+        const hx = u.x - 50, hy = 445, a = u.mode === 'shine' ? 0.32 + Math.sin(tl * 20) * 0.04 : 0.1;
+        out.push({ L: 2, t: 'poly', pts: [hx, hy - 7, 40, 300, 40, 520, hx, hy + 7], color: 0xfff3b0, alpha: a });
+      }
+    }
+    // smell puffs
+    for (const p of F.puffs) {
+      let x = p.x, y = p.y, s = 1, alpha = Math.min(1, 0.3 + p.conc * 1.1);
+      if (p.sucked) { const k = Math.min(1, p.suckT / 0.5); x = p.sx + (ex.ix - p.sx) * k; y = p.sy + (ex.iy - p.sy) * k; s = 1 - k * 0.85; alpha *= 1 - k * 0.6; }
+      const id = p.burp ? 'fx/burp-bubble' : p.r < 26 ? 'fx/gas-puff1' : p.r < 42 ? 'fx/gas-puff2' : 'fx/gas-puff3';
+      const [w0, h0] = fSize(id);
+      const w = p.r * 2.25 * s, h = w * (h0 / w0);
+      img(1, id, x, y, w, h, { ay: 0.5, alpha, rot: Math.sin(tl * 2 + p.id * 10) * 0.08 });
+      if (!p.burp && !p.attached && !p.sucked && Math.hypot(p.vx, p.vy) > 160) img(1, 'fx/gas-wisp', x - Math.sign(p.vx) * w * 0.55, y, w * 0.7, w * 0.26, { ay: 0.5, alpha: alpha * 0.7, flip: p.vx > 0, rot: Math.atan2(p.vy, Math.abs(p.vx)) * (p.vx > 0 ? 1 : -1) });
+    }
+    // fan aim preview: where the nearest puff would drift
+    if (F.fanPreview) out.push({ L: 2, t: 'dots', pts: F.fanPreview, color: 0x7cc95a });
+    // debug: noses and intake
+    if (window.__zyDebugBoxes) {
+      out.push({ L: 2, t: 'circle', x: ex.ix, y: ex.iy, r: ex.ir, color: 0x22c55e, alpha: 0.5 });
+      out.push({ L: 2, t: 'circle', x: ex.ix, y: ex.iy, r: c.suckRange || 180, color: 0x22c55e, alpha: 0.12 });
+      for (const a of actors) { const ns = npcNose(a.n, tl, a.pose); if (ns) out.push({ L: 2, t: 'circle', x: ns.x, y: ns.y, r: 6, color: 0xef4444, alpha: 0.9 }); }
+      const b = heroButt(); out.push({ L: 2, t: 'circle', x: b.x, y: b.y, r: 5, color: 0x3b82f6, alpha: 0.9 });
+    }
+    // ---- HUD (world units, top-left) ----
+    const top = Math.max(0, hudTopWorld);
+    const gx = 18, gy = top + 14;
+    const bar = (y, val, icon, tint) => {
+      img(3, 'ui/pressure-frame', gx + 105, y + 16, 210, 32, { ay: 0.5 });
+      img(3, 'ui/pressure-fill', gx + 5, y + 16, 200 * Math.max(0.02, val / 100), 22, { ax: 0, ay: 0.5, crop: Math.max(0.02, val / 100) });
+      if (icon) img(3, icon, gx - 2, y + 16, 30, 30, { ay: 0.5, alpha: tint });
+    };
+    bar(gy, F.pressure, 'fx/gas-puff1', 1);
+    if (F.pressure > 80) out.push({ L: 3, t: 'rect', x: gx, y: gy, w: 214, h: 32, color: 0xef4444, alpha: 0.18 + Math.sin(tl * 14) * 0.12, r: 14 });
+    let y2 = gy + 38;
+    if (c.burp) {
+      bar(y2, F.burp, 'fx/burp-bubble', 1);
+      if (F.burp > 80) out.push({ L: 3, t: 'rect', x: gx, y: y2, w: 214, h: 32, color: 0xef4444, alpha: 0.18 + Math.sin(tl * 14) * 0.12, r: 14 });
+      y2 += 38;
+    }
+    // suspicion: eye + small bar
+    img(3, 'ui/suspect-eye', gx + 16, y2 + 18, 36, 36, { ay: 0.5, alpha: 0.6 + Math.min(0.4, F.susp / 100) });
+    out.push({ L: 3, t: 'rect', x: gx + 38, y: y2 + 10, w: 130, h: 16, color: 0xffffff, alpha: 0.85, r: 8, stroke: 0x1b1d24 });
+    out.push({ L: 3, t: 'rect', x: gx + 40, y: y2 + 12, w: 126 * (F.susp / 100), h: 12, color: F.susp > 70 ? 0xef4444 : F.susp > 40 ? 0xf59e0b : 0xfacc15, alpha: 1, r: 6 });
+    // noise cover: now / coming in 1 s
+    const covers = coversAt(tl).filter(cv => cv.level !== 'none');
+    const cx = WORLD_W / 2, cy = top + 46;
+    if (covers.length) {
+      const cv = covers.sort((a, b) => (a.level === 'full' ? -1 : 1) - (b.level === 'full' ? -1 : 1))[0];
+      const pulse = 1 + Math.sin(tl * 12) * 0.06;
+      out.push({ L: 3, t: 'circle', x: cx, y: cy, r: 36, color: cv.level === 'full' ? 0x22c55e : 0xfacc15, alpha: 0.35 });
+      img(3, 'ui/cover-' + cv.kind, cx, cy, 60 * pulse, 60 * pulse, { ay: 0.5 });
+      out.push({ L: 3, t: 'tag', x: cx, y: cy + 44, text: cv.popcorn ? 'ป็อปคอร์นกรอบ! ปล่อยสั้นได้' : cv.level === 'full' ? 'ปล่อยยาวได้!' : 'ปล่อยสั้นได้', color: cv.level === 'full' ? 0x16a34a : 0xca8a04 });
+    } else {
+      const nx = coversAhead(tl, 1.0).find(cv => cv.start > tl && cv.level !== 'none');
+      if (nx) {
+        const blink = Math.floor(tl * 8) % 2 ? 0.55 : 1;
+        img(3, 'ui/cover-' + nx.kind, cx, cy, 46, 46, { ay: 0.5, alpha: blink });
+        out.push({ L: 3, t: 'tag', x: cx, y: cy + 38, text: 'เตรียม! ' + (nx.start - tl).toFixed(1) + ' วิ', color: 0x1b1d24 });
+      }
+    }
+    // cinema: the film strip shows what is coming up
+    if (c.movie) {
+      const X0 = 430, X1 = 770, Y = top + 104, span = 10;
+      out.push({ L: 3, t: 'rect', x: X0 - 6, y: Y - 14, w: X1 - X0 + 12, h: 28, color: 0x1b1d24, alpha: 0.7, r: 8 });
+      for (const cv of coversAhead(tl, span)) {
+        const a = X0 + Math.max(0, (cv.start - tl) / span) * (X1 - X0), b = X0 + Math.min(1, (cv.end - tl) / span) * (X1 - X0);
+        if (b <= X0) continue;
+        const col = cv.kind === 'boom' ? 0x22c55e : cv.kind === 'cry' ? 0x60a5fa : 0xfacc15;
+        out.push({ L: 3, t: 'rect', x: a, y: Y - 9, w: Math.max(4, b - a), h: 18, color: col, alpha: 0.85, r: 5 });
+        if (cv.kind !== 'cry' && a < X1 - 10) img(3, 'ui/cover-' + (cv.kind === 'laugh' ? 'laugh' : cv.kind), Math.max(X0 + 10, a + 10), Y, 22, 22, { ay: 0.5 });
+      }
+      const u = usherState(tl), uu = c.ushers;
+      // torch window on the strip
+      const tStart = tl < uu.at ? uu.at + uu.walkIn : uu.at + Math.floor((tl - uu.at) / uu.period) * uu.period + uu.walkIn;
+      for (const s0 of [tStart, tStart + uu.period]) {
+        const a = X0 + ((s0 - tl) / span) * (X1 - X0), b = X0 + ((s0 + uu.shine - tl) / span) * (X1 - X0);
+        if (b > X0 && a < X1) out.push({ L: 3, t: 'rect', x: Math.max(X0, a), y: Y + 6, w: Math.min(X1, b) - Math.max(X0, a), h: 5, color: 0xef4444, alpha: 0.95, r: 2 });
+      }
+      void u;
+      out.push({ L: 3, t: 'rect', x: X0 - 2, y: Y - 16, w: 4, h: 32, color: 0xffffff, alpha: 1, r: 2 });
+    }
+    return out;
+  }
+
+  // Canvas2D: draw the list straight away
+  function drawFartCanvas(layers) {
+    if (!F) return;
+    const list = fartDrawList();
+    for (const L of layers) for (const it of list) {
+      if (it.L !== L) continue;
+      const g = ctx;
+      if (it.t === 'img') {
+        const im = Art.get(it.id);
+        if (!im) continue;
+        g.save();
+        g.globalAlpha = it.alpha;
+        g.translate(it.x, it.y);
+        if (it.rot) g.rotate(it.rot);
+        if (it.flip) g.scale(-1, 1);
+        if (it.crop != null) {
+          g.drawImage(im, 0, 0, im.naturalWidth * it.crop, im.naturalHeight, -it.w * it.ax, -it.h * it.ay, it.w, it.h);
+        } else g.drawImage(im, -it.w * it.ax, -it.h * it.ay, it.w, it.h);
+        g.restore();
+      } else {
+        const col = '#' + it.color.toString(16).padStart(6, '0');
+        g.save();
+        g.globalAlpha = it.alpha ?? 1;
+        if (it.t === 'poly') {
+          g.fillStyle = col; g.beginPath(); g.moveTo(it.pts[0], it.pts[1]);
+          for (let i = 2; i < it.pts.length; i += 2) g.lineTo(it.pts[i], it.pts[i + 1]);
+          g.closePath(); g.fill();
+        } else if (it.t === 'rect') {
+          g.fillStyle = col; g.beginPath();
+          if (g.roundRect) g.roundRect(it.x, it.y, it.w, it.h, it.r || 0); else g.rect(it.x, it.y, it.w, it.h);
+          g.fill();
+          if (it.stroke != null) { g.strokeStyle = '#1b1d24'; g.lineWidth = 2; g.stroke(); }
+        } else if (it.t === 'circle') {
+          g.fillStyle = col; g.beginPath(); g.arc(it.x, it.y, it.r, 0, Math.PI * 2); g.fill();
+        } else if (it.t === 'dots') {
+          g.fillStyle = col;
+          for (let i = 0; i < it.pts.length; i += 2) { g.globalAlpha = 0.9 * (1 - i / it.pts.length); g.beginPath(); g.arc(it.pts[i], it.pts[i + 1], 5, 0, Math.PI * 2); g.fill(); }
+        } else if (it.t === 'tag') {
+          g.font = '800 17px Kanit, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+          g.lineWidth = 5; g.strokeStyle = '#fff'; g.strokeText(it.text, it.x, it.y);
+          g.fillStyle = col; g.fillText(it.text, it.x, it.y);
+        }
+        g.restore();
+      }
+    }
+  }
+
+  // Pixi: pooled sprites per layer + one Graphics per layer for shapes, text tags pooled too
+  function setupFartPixi() {
+    if (PX.fart) { for (const k of ['c0', 'c1', 'c2', 'c3']) PX.fart[k].destroy({ children: true }); }
+    PX.fart = null;
+    if (!isFart()) return;
+    const mkL = (parent) => { const c = new PIXI.Container(); parent.addChild(c); const g = new PIXI.Graphics(); c.addChild(g); c.g = g; c.pool = []; c.tags = []; return c; };
+    PX.fart = { c0: mkL(PX.actorLayer), c1: mkL(PX.fxLayer), c2: mkL(PX.fxLayer), c3: mkL(PX.uiLayer), crops: {} };
+  }
+  function cropTex(id, f) {
+    const k = id + ':' + Math.round(f * 100);
+    if (PX.fart.crops[k]) return PX.fart.crops[k];
+    const base = artTex(id);
+    if (!base) return null;
+    const w = Math.max(1, Math.round(base.source.width * Math.round(f * 100) / 100));
+    const t = new PIXI.Texture({ source: base.source, frame: new PIXI.Rectangle(0, 0, w, base.source.height) });
+    PX.fart.crops[k] = t;
+    return t;
+  }
+  function renderFartPixi() {
+    if (!PX.fart) return;
+    const list = fartDrawList();
+    for (let L = 0; L < 4; L++) {
+      const c = PX.fart['c' + L];
+      const g = c.g;
+      g.clear();
+      let si = 0, ti = 0;
+      // shapes first for HUD backgrounds (layer 3 rect behind its images), images after
+      for (const it of list) {
+        if (it.L !== L || it.t === 'img' || it.t === 'tag') continue;
+        if (it.t === 'poly') g.poly(it.pts).fill({ color: it.color, alpha: it.alpha });
+        else if (it.t === 'rect') { g.roundRect(it.x, it.y, it.w, it.h, it.r || 0).fill({ color: it.color, alpha: it.alpha }); if (it.stroke != null) g.stroke({ width: 2, color: 0x1b1d24 }); }
+        else if (it.t === 'circle') g.circle(it.x, it.y, it.r).fill({ color: it.color, alpha: it.alpha });
+        else if (it.t === 'dots') for (let i = 0; i < it.pts.length; i += 2) g.circle(it.pts[i], it.pts[i + 1], 5).fill({ color: it.color, alpha: 0.9 * (1 - i / it.pts.length) });
+      }
+      for (const it of list) {
+        if (it.L !== L) continue;
+        if (it.t === 'img') {
+          const tex = it.crop != null ? cropTex(it.id, it.crop) : artTex(it.id);
+          if (!tex) continue;
+          let sp = c.pool[si];
+          if (!sp) { sp = new PIXI.Sprite(tex); c.addChild(sp); c.pool[si] = sp; }
+          si++;
+          sp.visible = true;
+          if (sp.texture !== tex) sp.texture = tex;
+          sp.anchor.set(it.ax, it.ay);
+          sp.position.set(it.x, it.y);
+          sp.scale.set((it.flip ? -1 : 1) * it.w / tex.width, it.h / tex.height);
+          sp.rotation = it.rot;
+          sp.alpha = it.alpha;
+        } else if (it.t === 'tag') {
+          let tx = c.tags[ti];
+          if (!tx) {
+            tx = new PIXI.Text({ text: '', style: { fontFamily: 'Kanit, sans-serif', fontSize: 17, fontWeight: '800', fill: 0x1b1d24, stroke: { color: 0xffffff, width: 5 } } });
+            tx.anchor.set(0.5); c.addChild(tx); c.tags[ti] = tx;
+          }
+          ti++;
+          tx.visible = true;
+          if (tx.text !== it.text) tx.text = it.text;
+          if (tx._fill !== it.color) { tx._fill = it.color; tx.style.fill = it.color; }
+          tx.position.set(it.x, it.y);
+        }
+      }
+      for (let i = si; i < c.pool.length; i++) c.pool[i].visible = false;
+      for (let i = ti; i < c.tags.length; i++) c.tags[i].visible = false;
+    }
+  }
+
+  // aim preview while dragging: follow the nearest puff for 2.5 s with the fan applied
+  function updateFanPreview() {
+    if (!F) return;
+    if (!pull.active || !pull.valid || !isFart()) { F.fanPreview = null; return; }
+    const h = heroHand();
+    let best = null, bd = 1e9;
+    for (const p of F.puffs) {
+      if (p.attached || p.sucked) continue;
+      const d = Math.hypot(p.x - h.x, p.y - h.y);
+      if (d < 300 && d < bd) { bd = d; best = p; }
+    }
+    const src = best || (F.rel ? F.rel.puff : null) || { x: h.x, y: h.y, vx: 0, vy: 0, r: 24, rMax: 40, conc: 1, age: 0 };
+    const q = { ...src, attached: false };
+    const rad = (angleDeg * Math.PI) / 180, sp = 140 + pull.power * 560;
+    const d = Math.hypot(q.x - h.x, q.y - h.y), k = d < 160 ? 1 : Math.max(0, 1 - (d - 160) / 220);
+    q.vx = q.vx * (1 - k) + Math.cos(rad) * sp * k; q.vy = q.vy * (1 - k) - Math.sin(rad) * sp * k;
+    const pts = [];
+    let t = F.tl;
+    for (let i = 0; i < 150; i++) {
+      puffStep(q, t, 1 / 60); t += 1 / 60;
+      if (i % 6 === 0) pts.push(q.x, q.y);
+      if (puffCaught(q, t)) { pts.push(q.x, q.y); break; }
+    }
+    F.fanPreview = pts;
+  }
+
+
+  // ---------- test bot for world 8 (debug builds only call it) ----------
+  let botMem = { fanned: new Map(), lastFan: -9 };
+  function botSimFan(p0, ang, pw, tl0) {
+    // where would this puff go if fanned now? → [captureTime | null, touchesNose, closest distance]
+    const h = heroHand();
+    const q = { ...p0, attached: false };
+    const rad = (ang * Math.PI) / 180, sp = 140 + pw * 560;
+    const d0 = Math.hypot(q.x - h.x, q.y - h.y), k = d0 < 160 ? 1 : Math.max(0, 1 - (d0 - 160) / 220);
+    if (pw > 0) { q.vx = q.vx * (1 - k) + Math.cos(rad) * sp * k; q.vy = q.vy * (1 - k) - Math.sin(rad) * sp * k; }
+    let t = tl0, best = 1e9;
+    for (let i = 0; i < 60 * 9; i++) {
+      puffStep(q, t, 1 / 60); t += 1 / 60;
+      if (i % 3 === 0) for (const n of F.npcs) {
+        if (!n.present && !(n.rider)) continue;
+        if (n.rider && !n.present) continue;
+        const ns = npcNose(n, t);
+        if (ns && Math.hypot(q.x - ns.x, q.y - ns.y) < q.r * 0.55 + 20 && q.conc > 0.1) return [null, !n.dog, best, !!n.dog];
+      }
+      best = Math.min(best, Math.hypot(q.x - F.ex.ix, q.y - F.ex.iy));
+      if (puffCaught(q, t)) return [t - tl0, false, 0, false];
+      if (q.conc <= 0.06) break;
+    }
+    return [null, false, best, false];
+  }
+  function fartBotTick(dt) {
+    if (!F || phase === 'ended') return;
+    const tl = F.tl, c = F.c;
+    const covers = coversAt(tl);
+    const full = covers.find(cv => cv.level === 'full');
+    const short = covers.find(cv => cv.level === 'short');
+    const torch = c.script === 'cinema' && (['in', 'shine'].includes(usherState(tl + 0.4).mode) || ['in', 'shine'].includes(usherState(tl).mode));
+    const r = F.rel;
+    if (r) {
+      if (r.burp) { if (!full || full.left < 0.15 || F.burp < 3) fartRelease(); return; }
+      if (torch) { fartRelease(); return; }
+      if (full) { if (full.left < 0.15 || F.pressure < 5 || r.puff.amount > 44) fartRelease(); }
+      else if (short) { if (r.t > 0.75 || short.left < 0.15) fartRelease(); }
+      else if (r.t > 0.2) fartRelease();
+      return;
+    }
+    const free = F.puffs.filter(q => !q.sucked && !q.burp).length;
+    if (c.burp && F.burps < c.burp.quota && full && full.left > 0.6 && F.burp > 12 && !torch) { fartPress(true); return; }
+    if (!torch) {
+      if (full && full.left > 0.5 && F.pressure > 10 && free < 2) { fartPress(false); return; }
+      if (short && short.left > 0.85 && F.pressure > 14 && free < 2) { fartPress(false); return; }
+      if (F.pressure > 90) { fartPress(false); return; }
+    }
+    if (c.burp && F.burp > 92 && !torch) { // no cover coming in time: cough to make one
+      if (F.coughsLeft > 0 && !full) fartCough();
+    }
+    // fanning
+    if (F.fanT > 0 || tl - botMem.lastFan < 0.45) return;
+    const h = heroHand();
+    for (const p of F.puffs) {
+      if (p.attached || p.sucked || p.burp) continue;
+      if (Math.hypot(p.x - h.x, p.y - h.y) > 290) continue;
+      const lastF = botMem.fanned.get(p.id) || -9;
+      if (tl - lastF < 1.2) continue;
+      const stay = botSimFan(p, 0, 0, tl);
+      if (stay[0] != null && stay[0] < 6) continue; // it gets there on its own
+      let best = null;
+      for (let a = -70; a <= 85; a += 5) for (let pw = 0.1; pw <= 1.001; pw += 0.1) {
+        const s = botSimFan(p, a, pw, tl);
+        const score = s[0] != null ? s[0] : s[1] ? 1e6 : (s[3] && c.script === 'van' && !F.blames ? 50 : 100 + s[2]);
+        if (!best || score < best.score) best = { a, pw, score };
+      }
+      if (best && best.score < 1e6) { fartFan(best.a, best.pw); botMem.fanned.set(p.id, tl); botMem.lastFan = tl; }
+      break;
+    }
+  }
   function drawWalker() {
     if (!level.walker || !walkerState) return;
     const wk = level.walker;
@@ -4404,6 +5358,14 @@
     ctx.rect(0, 0, WORLD_W, WORLD_H);
     ctx.clip();
 
+    if (isFart()) {
+      drawBackground();
+      drawFartCanvas([0, 1, 2]);
+      drawParticles();
+      drawFartCanvas([3]);
+      ctx.restore();
+      return;
+    }
     drawBackground();
     drawWindIndicator();
     drawFan();
@@ -4740,13 +5702,15 @@
     const mk = (key, w, h, layer, res = 2) => { const d = makeDyn(w, h, res); PX[layer].addChild(d.sp); PX.dyn[key] = d; return d; };
     const t = level.target;
     if (t._w0 == null) t._w0 = t.w;
-    PX.tbox = targetBox();
-    PX.targetH = (GROUND_Y + 44) - PX.tbox.top;
-    mk('target', PX.tbox.w, PX.targetH, 'targetLayer');
+    if (!isFart()) {
+      PX.tbox = targetBox();
+      PX.targetH = (GROUND_Y + 44) - PX.tbox.top;
+      mk('target', PX.tbox.w, PX.targetH, 'targetLayer');
+    }
     if (level.sleeper) mk('sleeper', level.sleeper.w + 160, 340, 'sleeperLayer');
     if (level.fan) mk('fan', level.fan.range * 2 + 40, (GROUND_Y + 30) - (level.fan.y - 68 - level.fan.range - 20), 'fanLayer', level.fan.style === 'smoke' ? 0.8 : 1.25);
     if (level.cat) mk('cat', 200, level.cat.jumpHeight + 210, 'actorLayer');
-    mk('player', 210, 260, 'actorLayer');
+    if (!isFart()) mk('player', 210, 260, 'actorLayer');
     if (level.walker) mk('walker', 200, (GROUND_Y + 24) - (level.walker.y - 40), 'actorLayer');
     PX.pileCount = 0;
     if (level.bird) mk('bird', 170, 150, 'actorLayer');
@@ -4755,6 +5719,7 @@
     PX.canopies = level.obstacles.filter(o => o.style === 'awning').map((o, i) => ({ o, d: mk('canopy' + i, o.w + 40, 90, 'propsLayer') }));
     PX.windPill = mk('windPill', 230, 52, 'uiLayer');
     PX.windPillKey = '';
+    setupFartPixi();
   }
 
   // ---------- Effects ----------
@@ -4988,7 +5953,7 @@
       bakeDyn(PX.dyn.sleeper, sl.x - 80, GROUND_Y - 290, () => drawSleeper());
     }
     // Target (+ punch squash on win/rim)
-    {
+    if (PX.dyn.target) {
       const t = level.target;
       const d = PX.dyn.target;
       const tb = PX.tbox;
@@ -5023,7 +5988,7 @@
       const c = level.cat;
       bakeDyn(PX.dyn.cat, c.x - 100, c.baseY - c.jumpHeight - 130, () => drawCat());
     }
-    {
+    if (PX.dyn.player) {
       const d = PX.dyn.player;
       const by = playerBaseY();
       const rx = heroRunOffset();
@@ -5083,6 +6048,7 @@
     PX.poopG.clear();
     if (birdState.poopY !== null) PX.poopG.circle(birdState.poopX, birdState.poopY, 7).fill(0xf8fafc).stroke({ width: 2, color: 0x1b1d24 });
 
+    renderFartPixi();
     drawAimPixi();
     drawProjectilePixi(dt);
 
@@ -5211,6 +6177,10 @@
   }
 
   function drawAimPixi() {
+    if (isFart()) {
+      PX.aimG.clear(); PX.bandG.clear(); PX.heldItem.visible = false; PX.elastic.visible = false;
+      return;
+    }
     const g = PX.aimG;
     g.clear();
     const bg = PX.bandG;
@@ -5388,7 +6358,7 @@
     if (dist < 14) { pull.valid = false; return; }
     let ang = (Math.atan2(-dy, dx) * 180) / Math.PI; // screen y is down
     if (ang > 90 || ang < -90) ang = ang > 0 ? 85 : 5; // pulled the wrong way → clamp
-    angleDeg = Math.max(5, Math.min(85, ang));
+    angleDeg = isFart() ? Math.max(-70, Math.min(85, ang)) : Math.max(5, Math.min(85, ang));
     powerPct = 15 + pull.power * 85;
     pull.valid = pull.power >= 0.12;
     angleSlider.value = Math.round(angleDeg);
@@ -5497,6 +6467,11 @@
     if (!pull.active) return;
     pull.active = false;
     if (level.mode === 'stream' || pull.stream) { pull.stream = false; stopStream(); return; }
+    if (isFart()) {
+      if (F) F.fanPreview = null;
+      if (!cancelled && pull.valid) fartFan(angleDeg, pull.power);
+      return;
+    }
     if (!cancelled && pull.valid && phase === 'aim') {
       SoundFX.release(pull.power);
       releaseKick = 1;
@@ -5650,15 +6625,25 @@
         if (lv) MAP_NODES[lv.id] = [pin.anchor[0] * 100, pin.anchor[1] * 100];
       }
     }
+    // map page 4 (world 8 silent mission)
+    const mp4 = window.ART_MANIFEST.mapPage4;
+    if (mp4 && mp4.suggestedPins) {
+      const lv10 = LEVELS.filter(l => l.world === 10);
+      for (const pin of mp4.suggestedPins) {
+        const lv = lv10[pin.level - 1];
+        if (lv) MAP_NODES[lv.id] = [pin.anchor[0] * 100, pin.anchor[1] * 100];
+      }
+    }
   })();
   const MAP_PAGES = [
     { img: 'assets/Art/web/map-v2.jpg', worlds: [1, 2, 3, 4] },
     { img: 'assets/Art/web/map-v3.jpg', worlds: [5, 6, 7, 8] },
     { img: 'assets/Art/web/map-v4.jpg', worlds: [9] },
+    { img: 'assets/Art/web/map-v5.jpg', worlds: [10] },
   ];
-  const PIN_COLORS = { 1: 'yellow', 2: 'sky-blue', 3: 'pink-red', 4: 'lime-green', 5: 'orange', 6: 'purple', 7: 'teal', 8: 'lime-green', 9: 'ghost' };
+  const PIN_COLORS = { 1: 'yellow', 2: 'sky-blue', 3: 'pink-red', 4: 'lime-green', 5: 'orange', 6: 'purple', 7: 'teal', 8: 'lime-green', 9: 'ghost', 10: 'green' };
   let mapPage = 0;
-  const pageOfLevel = (i) => { const w = LEVELS[i] && LEVELS[i].world; return w >= 9 ? 2 : w >= 5 ? 1 : 0; };
+  const pageOfLevel = (i) => { const w = LEVELS[i] && LEVELS[i].world; return w === 10 ? 3 : w >= 9 ? 2 : w >= 5 ? 1 : 0; };
   let mapSelected = -1;
   function renderMapInfo(i) {
     const info = document.getElementById('mapInfo');
@@ -5756,6 +6741,12 @@
 
   window.addEventListener('keydown', (e) => {
     if (e.target.tagName === 'INPUT') return;
+    if (isFart() && (e.code === 'Space' || e.key === 'b' || e.key === 'B')) {
+      e.preventDefault();
+      if (!e.repeat) fartPress(e.code !== 'Space');
+      return;
+    }
+    if (isFart() && (e.key === 'c' || e.key === 'C')) { fartCough(); return; }
     if (e.code === 'Space') { e.preventDefault(); SoundFX.unlock(); startAction(); }
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
       e.preventDefault();
@@ -5769,6 +6760,28 @@
     }
     if (e.key === 'r' || e.key === 'R') loadLevel(currentLevelIdx, true);
   });
+
+  window.addEventListener('keyup', (e) => {
+    if (!isFart() || !F || !F.rel) return;
+    if ((e.code === 'Space' && !F.rel.burp) || ((e.key === 'b' || e.key === 'B') && F.rel.burp)) fartRelease();
+  });
+  // World 8 buttons: hold to let it out
+  for (const [id, burp] of [['btnRelease', false], ['btnBurp', true]]) {
+    const b = document.getElementById(id);
+    if (!b) continue;
+    b.addEventListener('pointerdown', (e) => { e.preventDefault(); try { b.setPointerCapture(e.pointerId); } catch (_) {} fartPress(burp); });
+    const up = () => { if (F && F.rel && F.rel.burp === burp) fartRelease(); };
+    b.addEventListener('pointerup', up);
+    b.addEventListener('pointercancel', up);
+    b.addEventListener('lostpointercapture', up);
+    b.addEventListener('contextmenu', (e) => e.preventDefault());
+  }
+  { const b = document.getElementById('btnCough'); if (b) b.addEventListener('click', (e) => { e.preventDefault(); fartCough(); }); }
+  for (const [id, art] of [['btnRelease', 'ui/btn-release'], ['btnBurp', 'fx/burp-bubble'], ['btnCough', 'ui/btn-cough']]) {
+    const im = document.querySelector('#' + id + ' img');
+    if (im) im.src = Art.url(art);
+  }
+  window.addEventListener('blur', () => { if (F && F.rel) fartRelease(); });
 
   document.getElementById('btnAllowPortrait').addEventListener('click', () => {
     document.body.classList.add('allow-portrait');
@@ -5823,6 +6836,24 @@
     },
     ghosts: () => ghosts.map(g => ({ k: g.kind, x: Math.round(g.x), y: Math.round(g.y), stun: +g.stunT.toFixed(1), arm: Math.round(g.arm || 0), st: g.state, pose: g.pose, a: +g.alpha.toFixed(2) })),
     boxes: (on) => { window.__zyDebugBoxes = on; },
+    // ---- world 8 test helpers ----
+    fart: () => F && ({ tl: +F.tl.toFixed(2), p: Math.round(F.pressure), b: Math.round(F.burp), s: Math.round(F.susp), ms: Math.round(F.maxSusp), clean: F.clean,
+      rel: F.rel ? { t: +F.rel.t.toFixed(2), tier: F.rel.tier, burp: F.rel.burp } : null, out: F.exported, burps: F.burps, released: F.released, lost: F.lost,
+      turned: F.turned, sniffed: F.sniffed, blames: F.blames, why: F.failWhy || '', open: exOpenAt(F.tl), covers: coversAt(F.tl).map(c => c.kind + ':' + c.level),
+      puffs: F.puffs.map(q => ({ x: Math.round(q.x), y: Math.round(q.y), r: Math.round(q.r), c: +q.conc.toFixed(2), att: !!q.attached, s: !!q.sucked })),
+      npcs: F.npcs.map(n => ({ k: n.kind, pose: npcPose(n, F.tl), here: n.present, nose: npcNose(n, F.tl) })), hero: heroPoseId(), butt: heroButt(), phase }),
+    fset: (o) => { for (const k of Object.keys(o)) F[k] = o[k]; }, fput: (x, y, conc = 1) => { F.puffs.push({ x, y, vx: 0, vy: 0, r: 26, rMax: 60, amount: 10, conc, age: 0, burp: false, attached: false, id: Math.random() }); },
+    fpress: (b) => fartPress(!!b), frelease: () => fartRelease(), ffan: (a, pw) => fartFan(a, pw), fcough: () => fartCough(),
+    // a bot that knows the schedule: used by the tests to prove each level can be won
+    botTick: (dt = 1 / 60) => fartBotTick(dt),
+    trialFart: (i, maxT = 120) => {
+      playingStarted = true; titleOverlay.classList.add('hidden'); levelsModal.classList.add('hidden');
+      loadLevel(i, false);
+      botMem = { fanned: new Map(), lastFan: -9 };
+      const steps = Math.round(maxT * 60);
+      for (let k = 0; k < steps && phase !== 'ended'; k++) { fartBotTick(1 / 60); update(1 / 60); }
+      return { win: phase === 'ended' && playerEmotion === 'win', ...window.__zy.fart(), stars: progress[level.id] || 0 };
+    },
     turb: () => turbState, peeAim: () => {
       // test helper: best slider aim whose drop, launched now, lands in the bowl (wind / sway / drunk known)
       const t = level.target, hand = getHandPos(), pT = PROJECTILE_TYPES[curProjType()];

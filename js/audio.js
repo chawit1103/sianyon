@@ -524,5 +524,40 @@ const SoundFX = (() => {
       tone(650 + Math.random() * 250, 900, 0.05, 'sine', 0.03);
     },
     click() { tone(500, 600, 0.04, 'sine', 0.06); },
+    // ---- World 8 (silent mission) ----
+    fartTap() { noise(0.22, 1400, 0.03, 0, 'bandpass', null, 2, 700); },
+    fartLoud(len = 0.2) {
+      // a wobbly low buzz: two detuned saws dropping in pitch + breathy noise
+      const f = 70 + Math.random() * 40;
+      tone(f, f * 0.75, len, 'sawtooth', 0.11);
+      tone(f * 1.5, f * 1.1, len * 0.8, 'square', 0.035);
+      noise(len, 300, 0.05, 0, 'lowpass', null, 1);
+    },
+    burp(big = false) {
+      if (!big && !throttle('burp', 150)) return;
+      const f = big ? 110 : 150 + Math.random() * 30;
+      tone(f, f * 0.6, big ? 0.9 : 0.22, 'sawtooth', big ? 0.14 : 0.09);
+      noise(big ? 0.8 : 0.18, 500, 0.04, 0, 'bandpass', null, 2);
+    },
+    cough() {
+      for (let i = 0; i < 2; i++) { noise(0.13, 900, 0.12, i * 0.22, 'bandpass', null, 1.2, 500); tone(220, 160, 0.1, 'square', 0.04, i * 0.22); }
+    },
+    sniff() { if (throttle('sniff', 300)) { noise(0.12, 3000, 0.05, 0, 'highpass', null, 0.7); noise(0.12, 3000, 0.05, 0.16, 'highpass', null, 0.7); } },
+    gasp() { tone(500, 900, 0.18, 'sine', 0.1); tone(700, 1200, 0.15, 'triangle', 0.05, 0.05); },
+    slurp() { tone(300, 1400, 0.25, 'sine', 0.08); noise(0.25, 1200, 0.04, 0, 'bandpass', null, 2, 3000); },
+    door(open) { noise(0.35, open ? 900 : 600, 0.04, 0, 'bandpass', null, 1, open ? 1600 : 300); },
+    brake() { noise(0.6, 3200, 0.06, 0, 'bandpass', null, 8, 2400); tone(1800, 1500, 0.5, 'sawtooth', 0.025); },
+    coverWarn() { tone(880, 880, 0.06, 'square', 0.03); tone(880, 880, 0.06, 'square', 0.03, 0.12); },
+    cover(kind) {
+      // the noise that hides a fart (louder than the fart itself)
+      if (kind === 'ding') { tone(1320, 1320, 0.7, 'sine', 0.16); tone(990, 990, 0.9, 'sine', 0.12, 0.25); }
+      else if (kind === 'laugh') { for (let i = 0; i < 6; i++) tone(320 + (i % 2) * 90, 260, 0.13, 'triangle', 0.09, i * 0.2); }
+      else if (kind === 'whoosh') noise(1.3, 700, 0.09, 0, 'bandpass', null, 0.8, 300);
+      else if (kind === 'boom') { noise(1.2, 160, 0.3, 0, 'lowpass', null, 0.7, 60); tone(80, 35, 0.9, 'sine', 0.28); }
+      else if (kind === 'popcorn') { for (let i = 0; i < 10; i++) noise(0.03, 3500, 0.06, i * 0.18 + Math.random() * 0.08, 'bandpass', null, 3); }
+      else if (kind === 'music') { const n = [392, 440, 523, 440, 392, 330]; n.forEach((f, i) => tone(f, f, 0.32, 'square', 0.05, i * 0.36)); }
+      else if (kind === 'brass') { const n = [262, 330, 392, 523, 392, 523]; n.forEach((f, i) => { tone(f, f, 0.32, 'sawtooth', 0.07, i * 0.34); tone(f * 1.5, f * 1.5, 0.3, 'square', 0.025, i * 0.34); }); }
+      else if (kind === 'cough') { /* the cough plays its own sound */ }
+    },
   };
 })();
