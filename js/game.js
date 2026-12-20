@@ -223,6 +223,7 @@
     return false;
   }
   function curProjType() {
+    if (specialArmed && level.special) return level.special.item;
     return level.sequence ? level.sequence[Math.min(seqIdx, level.sequence.length - 1)] : level.projectile;
   }
   function momDisplayName() {
@@ -281,6 +282,7 @@
     liftFrame = 'open'; ghostSide = 0; tunnelDark = 0; turbState = 'calm'; turbT = 0; hiccupT = 0; hiccupKick = 0;
     walkerGrab = 0;
     levelLoadTime = time;
+    initGhosts();
     coins = (level.coins || []).map(c => ({ x: c.x, y: c.y, taken: false }));
 
     // Reset obstacles
@@ -331,13 +333,14 @@
     3: 'assets/Art/web/ui-scooter.png', 4: 'assets/Art/web/ui-bonus.png',
     5: 'assets/Art/web/ui-world-office.png', 6: 'assets/Art/web/ui-world-travel.png',
     7: 'assets/Art/web/ui-world-chaos.png', 8: 'assets/Art/web/ui-world-pee2.png',
+    9: 'assets/Art/web/ui-world-ghost.png',
   };
   const STAR_IMG = '<img class="star-ico" src="assets/Art/web/ui-star.png" alt="★" />';
   const EMPTY_IMG = '<img class="star-ico" src="assets/Art/web/ui-empty.png" alt="☆" />';
   function starsHtml(n) { return STAR_IMG.repeat(n) + EMPTY_IMG.repeat(3 - n); }
 
   function songForLevel(lv) {
-    return { 1: 'home', 2: 'chaos', 3: 'outside', 4: 'bonus', 5: 'home', 6: 'outside', 7: 'chaos', 8: 'bonus' }[lv.world] || 'home';
+    return { 1: 'home', 2: 'chaos', 3: 'outside', 4: 'bonus', 5: 'home', 6: 'outside', 7: 'chaos', 8: 'bonus', 9: 'bonus' }[lv.world] || 'home';
   }
 
   function syncSliderLabels() {
@@ -453,7 +456,8 @@
       life: 0,
     };
     currentTrail = [{ x: hand.x, y: hand.y }];
-    energyLeft--;
+    if (projectile.type === 'talisman' && level.special) { specialLeft--; updateSpecialBtn(); }
+    else energyLeft--;
     throwsUsed++;
     throwPoseT = 0.38;
     updateEnergyUI();
@@ -564,7 +568,17 @@
     nextSeqItem();
   }
 
-  function missShot(msg) {
+  function missShot(msg, quiet) {
+    // the talisman is a side throw: it never costs lazy-energy and never fails the level by itself
+    if (projectile && projectile.type === 'talisman' && level.special) {
+      ghostTrail = [...currentTrail];
+      projectile = null;
+      specialArmed = false;
+      updateSpecialBtn(); updateProjChip();
+      if (phase !== 'ended') { phase = 'aim'; btnGo.disabled = false; }
+      if (!quiet) showToast(msg || 'ยันต์ปลิวไปไหนแล้ว', '', 1.2);
+      return;
+    }
     shockPoseT = 0.9;
     if (level.sequence) {
       const lx = projectile ? Math.max(40, Math.min(WORLD_W - 40, projectile.x)) : level.playerX + 80;
@@ -814,6 +828,7 @@
     }
 
     updateV3Mechanics(dt);
+    updateGhosts(dt);
 
     // Fan oscillation
     if (level.fan) {
@@ -1005,6 +1020,7 @@
 
         // Splats: walker, obstacles, floor → mess
         let splat = false;
+        if (ghosts.length && ghostsHitDrop(sp)) splat = true;
         if (level.walker && walkerState) {
           const wk = level.walker;
           if (sp.x > walkerState.x - wk.w / 2 && sp.x < walkerState.x + wk.w / 2 && sp.y > wk.y && sp.y < wk.y + wk.h) {
@@ -1171,15 +1187,18 @@
           return;
         }
       }
-      // Person targets (water balloon, cake): any touch on the box counts
-      if (level.target.hitBox) {
-        const tb = level.target;
-        if (Math.abs(projectile.x - targetX) < tb.w / 2 + pType.radius * 0.5 && projectile.y + pType.radius * 0.5 > tb.y && projectile.y < tb.y + tb.h) {
+      // World 7 ghosts
+      if (ghosts.length && ghostsHitProjectile(pType)) return;
+      if (!projectile) return;
+      // Person targets (water balloon, cake) and side-opening targets (window): any touch on the box counts
+      if (level.target.hitBox && projectile.type !== 'talisman') {
+        const tb = level.target, hb = tb.hit || tb;
+        if (Math.abs(projectile.x - targetX) < hb.w / 2 + pType.radius * 0.5 && projectile.y + pType.radius * 0.5 > hb.y && projectile.y < hb.y + hb.h) {
           ghostTrail = [...currentTrail];
           spawnBurst(projectile.x, projectile.y, pType.fragile ? '#60a5fa' : '#fbcfe8', 22);
           projectile = null;
           shakeMag = 10;
-          onTargetHit('โดนเต็มๆ! เป๊ะมาก');
+          onTargetHit(tb.winMsg || 'โดนเต็มๆ! เป๊ะมาก');
           return;
         }
       }
@@ -1211,7 +1230,7 @@
       const rimY = t.y - 10;
       const inner = halfW - 9;
       const dxT = projectile.x - targetX;
-      if (!t.hitBox && prevY <= rimY && projectile.y > rimY && projectile.vy > 0 && Math.abs(dxT) < inner) {
+      if (!t.hitBox && projectile.type !== 'talisman' && prevY <= rimY && projectile.y > rimY && projectile.vy > 0 && Math.abs(dxT) < inner) {
         const impact = Math.hypot(projectile.vx, projectile.vy);
         if (level.quiet && impact > level.quiet && level.sleeper) {
           sleeperAwake = true;
@@ -2427,6 +2446,20 @@
   // Art pack v3 targets that are people, vehicles, rows of bowls etc.
   function drawTargetArtV3(t, x, state) {
     const won = state === 'win';
+    if (t.type === 'window2') {
+      // the friend stuck upstairs waits inside the window frame; the front lip covers his waist
+      const g = goalPlacement(t, x, state);
+      if (!g) return false;
+      ctx.drawImage(g.img, g.x, g.y, g.w, g.h);
+      const bob = won ? Math.abs(Math.sin(time * 8)) * -4 : Math.sin(time * 3) * 1.5;
+      drawSpriteBC(won ? 'npc/friend-window-happy' : 'npc/friend-window', x + 4, g.y + g.h * 0.86 + bob, 86, false);
+      return true;
+    }
+    if (t.type === 'pinto') {
+      // the old temple caretaker sits beside his tiffin box on the sala
+      drawSpriteBC(won ? 'npc/caretaker-happy' : 'npc/caretaker', x + 100, 442, 124, false);
+      return false;
+    }
     if (t.type === 'momlap' && momUnderTarget()) drawMom(true);
     if (t.type === 'friend') {
       // body sits right of centre in the 300px sprite; the hit box covers the body
@@ -2532,6 +2565,7 @@
     if (t.type === 'bdayFriend') return { off: -120, w: 240, top: t.y - 60 };
     if (t.type === 'lift') return { off: -130, w: 260, top: t.y - 175 };
     if (t.type === 'momlap') return { off: -170, w: 340, top: t.y - 140 };
+    if (t.type === 'pinto') return { off: -120, w: 300, top: t.y - 140 };
     const base = Art.GOALS[t.type], sp = base && Art.sprite(`${base}-idle`);
     const half = sp ? Math.max(120, Math.ceil(((t._w0 || t.w) / (sp.rimRatio || 0.8)) / 2 + 14)) : 120;
     return { off: -half, w: half * 2, top };
@@ -3544,6 +3578,329 @@
     }
   }
 
+
+  // ===================== World 7: comedy ghosts =====================
+  // Every frame id is written out here so the web build finds them.
+  const GHOST_ART = {
+    krasue: { fly1: 'ghosts/krasue-fly1', fly2: 'ghosts/krasue-fly2', chomp: 'ghosts/krasue-chomp', hit: 'ghosts/krasue-hit', happy: 'ghosts/krasue-happy' },
+    krahang: { fly1: 'ghosts/krahang-fly1', fly2: 'ghosts/krahang-fly2', bounce: 'ghosts/krahang-bounce', hit: 'ghosts/krahang-hit' },
+    jiangshi: { stand: 'ghosts/jiangshi-stand', hop: 'ghosts/jiangshi-hop', frozen: 'ghosts/jiangshi-frozen', fall: 'ghosts/jiangshi-fall' },
+    tanee: { hide: 'ghosts/tanee-hide', peek: 'ghosts/tanee-peek', angry: 'ghosts/tanee-angry', eat: 'ghosts/tanee-eat' },
+    nak: { window: 'ghosts/nak-window', reach: 'ghosts/nak-reach', shy: 'ghosts/nak-shy', seg: 'ghosts/nak-arm-segment', hand: 'ghosts/nak-arm-hand' },
+  };
+  const GHOST_NAMES = { krasue: 'กระสือ', krahang: 'กระหัง', jiangshi: 'ผีดิบจีน', tanee: 'นางตานี', nak: 'แม่นาค' };
+  // art faces LEFT; sizes in game units (art is 2x)
+  const GHOST_SIZE = { krasue: [110, 130], krahang: [180, 140], jiangshi: [100, 160], tanee: [130, 170], nak: [180, 150] };
+  let ghosts = [], ghostTurn = -1, specialLeft = 0, specialArmed = false, taneeSeenT = 0;
+
+  function initGhosts() {
+    ghosts = (level.ghosts || []).map((d, i) => ({
+      d, i, kind: d.kind, x: d.x != null ? d.x : d.minX, y: d.y != null ? d.y : GROUND_Y,
+      dir: -1, t: 0, pose: null, poseT: 0, stunT: 0, arm: 0, armPhase: 'in', lift: 0, alpha: 1,
+      hopCycle: 0, warn: false,
+    }));
+    ghostTurn = -1;
+    specialLeft = level.special ? level.special.count : 0;
+    specialArmed = false;
+    taneeSeenT = 0;
+    updateSpecialBtn();
+  }
+  function ghostActive(g) {
+    if (!level.ghostTurns) return true;
+    return g.i === ghostTurn;
+  }
+  function ghostPhaseTime() { return time - levelLoadTime; }
+
+  function updateGhosts(dt) {
+    if (!ghosts.length) return;
+    const lt = ghostPhaseTime();
+    if (level.ghostTurns) {
+      const n = ghosts.length, k = Math.floor(lt / level.ghostTurns.period) % n;
+      if (k !== ghostTurn) {
+        ghostTurn = k;
+        if (playingStarted && phase !== 'ended') showToast(`👻 ตาของ${GHOST_NAMES[ghosts[k].kind]}!`, '', 1.1);
+      }
+    }
+    for (const g of ghosts) {
+      const d = g.d;
+      g.t += dt;
+      const target = ghostActive(g) ? 1 : 0;
+      g.alpha += (target - g.alpha) * Math.min(1, dt * 6);
+      if (g.poseT > 0) { g.poseT -= dt; if (g.poseT <= 0) g.pose = null; }
+      if (g.stunT > 0) g.stunT -= dt;
+      const stunned = g.stunT > 0;
+      if (g.kind === 'krasue') {
+        if (!stunned && g.pose !== 'happy') {
+          g.x += g.dir * d.speed * dt;
+          if (g.x < d.minX) { g.x = d.minX; g.dir = 1; }
+          if (g.x > d.maxX) { g.x = d.maxX; g.dir = -1; }
+        }
+        g.y = d.y + Math.sin(g.t * 2.2) * (d.amp || 30);
+        // she lunges at anything flying close by
+        if (!stunned && !g.pose && projectile && Math.hypot(projectile.x - g.x, projectile.y - g.y) < 120) { g.pose = 'chomp'; g.poseT = 0.35; }
+      } else if (g.kind === 'krahang') {
+        if (!stunned) {
+          g.x += g.dir * d.speed * dt;
+          if (g.x < d.minX) { g.x = d.minX; g.dir = 1; }
+          if (g.x > d.maxX) { g.x = d.maxX; g.dir = -1; }
+        }
+        g.y = d.y + Math.sin(g.t * 3) * 10 + (stunned ? Math.min(60, (4 - g.stunT) * 40) : 0);
+      } else if (g.kind === 'jiangshi') {
+        const P = d.period || 1.2, k = (g.t % P) / P;
+        if (!stunned) {
+          // a hop takes the first 55% of each beat, then he stands still
+          if (k < 0.55) {
+            g.lift = Math.sin((k / 0.55) * Math.PI) * (d.hop || 90);
+            g.x += g.dir * (d.step || 70) / (0.55 * P) * dt;
+            if (g.x < d.minX) { g.x = d.minX; g.dir = 1; }
+            if (g.x > d.maxX) { g.x = d.maxX; g.dir = -1; }
+          } else g.lift = 0;
+        } else g.lift = Math.max(0, g.lift - dt * 400);
+      } else if (g.kind === 'nak') {
+        const c = d.cycle, k = g.t % c.period;
+        const tOut = c.wait, tHold = tOut + c.out, tBack = tHold + c.hold, tEnd = tBack + c.back;
+        if (stunned) { g.arm = Math.max(0, g.arm - dt * 600); g.armPhase = 'in'; }
+        else if (k < tOut) { g.arm = 0; g.armPhase = 'in'; g.warn = k > tOut - 0.6; }
+        else if (k < tHold) { g.arm = d.armMax * ((k - tOut) / c.out); g.armPhase = 'out'; g.warn = false; }
+        else if (k < tBack) { g.arm = d.armMax; g.armPhase = 'hold'; }
+        else if (k < tEnd) { g.arm = d.armMax * (1 - (k - tBack) / c.back); g.armPhase = 'back'; }
+        else { g.arm = 0; g.armPhase = 'in'; }
+      } else if (g.kind === 'tanee') {
+        if (g.pose === 'eat' || stunned) { g.state = 'hide'; }
+        else {
+          const c = d.cycle, k = g.t % c.period;
+          g.state = k < c.hide ? 'hide' : 'peek';
+          g.warn = k > c.hide - 0.7 && k < c.hide;
+        }
+        // stream levels: peeing while she peeks out = caught
+        if (level.mode === 'stream' && ghostActive(g) && g.state === 'peek' && !g.pose && phase === 'streaming') {
+          taneeSeenT += dt;
+          if (taneeSeenT > 0.35) {
+            g.pose = 'angry'; g.poseT = 3;
+            stopStream();
+            shakeMag = 14;
+            SoundFX.thud();
+            triggerFail('🍌', 'นางตานีเห็นแล้ว!', 'ฉี่ใต้ต้นกล้วยตอนนางโผล่มา โดนใบตองฟาดก้นเลย! รอให้นางหลบหลังใบตองก่อน หรือโยนกล้วยล่อ');
+          }
+        } else taneeSeenT = 0;
+      }
+    }
+  }
+
+  // Sprite box (top-left + size) of a ghost frame, and its hit rects in world units
+  function ghostFrame(g) {
+    const A = GHOST_ART[g.kind];
+    const st = g.stunT > 0;
+    if (g.kind === 'krasue') return st ? A.hit : g.pose === 'happy' ? A.happy : g.pose === 'chomp' ? A.chomp : (Math.floor(g.t * 6) % 2 ? A.fly2 : A.fly1);
+    if (g.kind === 'krahang') return st || g.pose === 'hit' ? A.hit : g.pose === 'bounce' ? A.bounce : (Math.floor(g.t * 7) % 2 ? A.fly2 : A.fly1);
+    if (g.kind === 'jiangshi') return st ? (g.stunT > (level.special ? 3.2 : 0) ? A.frozen : A.fall) : g.lift > 4 ? A.hop : A.stand;
+    if (g.kind === 'tanee') return g.pose === 'eat' ? A.eat : g.pose === 'angry' ? A.angry : g.state === 'peek' ? A.peek : A.hide;
+    if (g.kind === 'nak') return g.pose === 'shy' || st ? A.shy : g.arm > 2 ? A.reach : A.window;
+    return null;
+  }
+  function ghostBox(g) {
+    const [w, h] = GHOST_SIZE[g.kind];
+    // krasue and krahang hang from their centre; the others stand on their base
+    if (g.kind === 'krasue' || g.kind === 'krahang') return { x: g.x - w / 2, y: g.y - h / 2, w, h };
+    return { x: g.x - w / 2, y: g.y - h - (g.lift || 0), w, h };
+  }
+  function ghostFlip(g) {
+    if (g.kind === 'nak') return !!g.d.faceLeft; // nak-reach art reaches right; flipped she reaches toward the player
+    if (g.kind === 'tanee') return false;
+    return g.dir > 0; // art faces left
+  }
+  function ghostRects(g) {
+    const id = ghostFrame(g);
+    const sp = Art.sprite(id) || {};
+    const b = ghostBox(g), flip = ghostFlip(g);
+    const out = [];
+    if (sp.hitbox) {
+      const [hx, hy, hw, hh] = sp.hitbox;
+      out.push({ part: 'body', x: b.x + (flip ? 1 - hx - hw : hx) * b.w, y: b.y + hy * b.h, w: hw * b.w, h: hh * b.h });
+    }
+    if (g.kind === 'nak' && g.arm > 2 && !(g.stunT > 0) && g.pose !== 'shy') {
+      // arm from the right edge of the reach art: segment top-left (180, 67.5), hand top-left (180 + arm, 52.5)
+      const seg = { x: b.x + 180, y: b.y + 67.5 + 30 * 0.23, w: g.arm, h: 30 * 0.45 };
+      const hand = { x: b.x + 180 + g.arm + 60 * 0.22, y: b.y + 52.5 + 50 * 0.29, w: 60 * 0.69, h: 50 * 0.52 };
+      for (const [part, r] of [['arm', seg], ['hand', hand]]) {
+        const rx = flip ? 2 * (b.x + b.w / 2) - r.x - r.w : r.x;
+        out.push({ part, x: rx, y: r.y, w: r.w, h: r.h });
+      }
+    }
+    return out;
+  }
+  const circleRect = (cx, cy, r, R) => {
+    const nx = Math.max(R.x, Math.min(cx, R.x + R.w)), ny = Math.max(R.y, Math.min(cy, R.y + R.h));
+    return (cx - nx) ** 2 + (cy - ny) ** 2 < r * r;
+  };
+
+  // Projectile vs ghosts. Returns true when the throw is over.
+  function ghostsHitProjectile(pType) {
+    if (!projectile) return false;
+    for (const g of ghosts) {
+      if (!ghostActive(g) || g.alpha < 0.5 || g.hitCd > time) continue;
+      if (g.stunT > 0 && g.kind !== 'jiangshi') continue;
+      const rects = ghostRects(g);
+      const hit = rects.find(R => circleRect(projectile.x, projectile.y, pType.radius * 0.7, R));
+      if (!hit) continue;
+      g.hitCd = time + 0.25;
+      const isTalisman = projectile.type === 'talisman';
+      if (isTalisman) {
+        g.stunT = g.kind === 'jiangshi' ? 4.2 : 4.0;
+        g.pose = g.kind === 'nak' ? 'shy' : g.kind === 'tanee' ? null : null; g.poseT = 4;
+        shakeMag = 8;
+        SoundFX.rim();
+        spawnBurst(projectile.x, projectile.y, '#facc15', 18);
+        showToast(`📜 แปะยันต์${GHOST_NAMES[g.kind]}! หยุดไป 4 วินาที`, 'good', 1.6);
+        missShot('ยันต์ติดแล้ว รีบโยนเลย!', true);
+        return true;
+      }
+      if (g.kind === 'krasue') {
+        g.pose = 'happy'; g.poseT = 1.8;
+        SoundFX.thud();
+        spawnBurst(projectile.x, projectile.y, '#9ff0d8', 14);
+        missShot('กระสือคาบไปกินซะแล้ว! เล็งหลบปากเธอนะ');
+        return true;
+      }
+      if (g.kind === 'krahang') {
+        if (projectile.vy > 0 && projectile.y < hit.y + hit.h * 0.6) {
+          // bounced off a winnowing tray: free trick shot
+          projectile.vy = -Math.max(420, Math.abs(projectile.vy) * 0.92);
+          projectile.vx = Math.max(projectile.vx, 160) * 1.05;
+          g.pose = 'bounce'; g.poseT = 0.45;
+          SoundFX.bounce();
+          spawnBurst(projectile.x, projectile.y, '#fde68a', 10);
+          showToast('🪃 ชิ่งกระด้งกระหัง!', 'good', 0.9);
+          return false;
+        }
+        g.pose = 'hit'; g.poseT = 0.8;
+        projectile.vx = -Math.abs(projectile.vx) * 0.3; projectile.vy = Math.max(projectile.vy, 60);
+        SoundFX.thud();
+        showToast('ชนกระหังกลางอากาศ!', 'danger', 0.9);
+        return false;
+      }
+      if (g.kind === 'jiangshi') {
+        if (g.stunT > 0) continue;
+        projectile.vx = -Math.abs(projectile.vx) * 0.35; projectile.vy = Math.min(projectile.vy, -120);
+        SoundFX.bounce();
+        spawnBurst(projectile.x, projectile.y, '#9ff0d8', 8);
+        showToast('ผีดิบจีนกระโดดรับ... แล้วปัดทิ้ง!', 'danger', 1.0);
+        return false;
+      }
+      if (g.kind === 'nak') {
+        if (hit.part === 'body') { g.pose = 'shy'; g.poseT = 1.4; showToast('แม่นาคเขินเลย ปาใส่ทำไม!', '', 1.2); }
+        else showToast('✋ แม่นาคยื่นมือมาปัด!', 'danger', 1.0);
+        projectile.vx = -Math.abs(projectile.vx) * 0.2; projectile.vy = 160;
+        SoundFX.thud();
+        return false;
+      }
+      if (g.kind === 'tanee') {
+        g.pose = 'angry'; g.poseT = 1.4;
+        projectile.vx = -Math.abs(projectile.vx) * 0.25; projectile.vy = 120;
+        SoundFX.thud();
+        showToast('นางตานีเอาใบตองปัด!', 'danger', 1.0);
+        return false;
+      }
+    }
+    return false;
+  }
+  // Pee drops landing on Tanee make her cross (counts as mess)
+  function ghostsHitDrop(sp) {
+    for (const g of ghosts) {
+      if (!ghostActive(g) || g.kind !== 'tanee') continue;
+      const R = ghostRects(g)[0];
+      if (R && sp.x > R.x && sp.x < R.x + R.w && sp.y > R.y && sp.y < R.y + R.h) {
+        if (g.pose !== 'angry' && g.pose !== 'eat') { g.pose = 'angry'; g.poseT = 1.2; showToast('อุ๊ย! โดนนางตานี', 'danger', 1.0); }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function useSpecial() {
+    if (!level.special || specialLeft <= 0 || phase === 'ended' || phase === 'scold') return;
+    SoundFX.click();
+    if (level.special.item === 'bananabunch') {
+      // toss bananas to Tanee: she eats and stops peeking for a while
+      const tn = ghosts.find(g => g.kind === 'tanee');
+      if (!tn) return;
+      specialLeft--;
+      tn.pose = 'eat'; tn.poseT = level.special.eatFor || 6;
+      spawnBurst(tn.x, tn.y - 120, '#fde047', 14);
+      showToast('🍌 โยนกล้วยให้นางตานี ได้เวลาทองแล้ว!', 'good', 1.4);
+      updateSpecialBtn();
+      return;
+    }
+    if (phase !== 'aim') return;
+    specialArmed = !specialArmed;
+    updateSpecialBtn();
+    updateProjChip();
+  }
+  function updateSpecialBtn() {
+    const b = document.getElementById('btnSpecial');
+    if (!b) return;
+    const sp = level && level.special;
+    b.classList.toggle('hidden', !sp);
+    if (!sp) return;
+    const id = Art.ITEMS[sp.item];
+    b.innerHTML = `<img class="chip-ico" src="${Art.url(id)}" alt="" /><span>${sp.item === 'talisman' ? (specialArmed ? 'ใช้ยันต์อยู่' : 'ยันต์') : 'โยนกล้วย'} ×${specialLeft}</span>`;
+    b.classList.toggle('armed', specialArmed);
+    b.disabled = specialLeft <= 0;
+  }
+
+  // Drawing (world coordinates)
+  function drawGhost(g) {
+    if (g.alpha < 0.03) return;
+    const id = ghostFrame(g);
+    const img = Art.get(id);
+    const b = ghostBox(g), flip = ghostFlip(g);
+    ctx.save();
+    ctx.globalAlpha = g.alpha * (g.stunT > 0 && g.kind !== 'jiangshi' ? 0.75 : 1);
+    if (g.kind === 'jiangshi' || g.kind === 'tanee') drawShadow(g.x, (g.kind === 'jiangshi' ? GROUND_Y : g.y) + 2, 34 - (g.lift || 0) * 0.12, 7, 0.22);
+    // warning bubble just before Mae Nak reaches out / Tanee peeks
+    if (g.warn) {
+      ctx.save(); ctx.fillStyle = '#fff'; ctx.strokeStyle = '#1b1d24'; ctx.lineWidth = 3;
+      const bx = g.x + (g.kind === 'nak' ? -60 : 0), by = b.y - 12 + Math.sin(time * 20) * 2;
+      ctx.beginPath(); ctx.arc(bx, by, 14, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#ef4444'; ctx.font = '900 20px Kanit, sans-serif'; ctx.textAlign = 'center'; ctx.fillText('!', bx, by + 7);
+      ctx.restore();
+    }
+    if (g.kind === 'nak' && g.arm > 2 && id === GHOST_ART.nak.reach) {
+      ctx.save();
+      if (flip) { ctx.translate(2 * (b.x + b.w / 2), 0); ctx.scale(-1, 1); }
+      const seg = Art.get(GHOST_ART.nak.seg), hand = Art.get(GHOST_ART.nak.hand);
+      if (seg) {
+        let done = 0;
+        while (done < g.arm) {
+          const wpart = Math.min(100, g.arm - done);
+          ctx.drawImage(seg, 0, 0, seg.naturalWidth * (wpart / 100), seg.naturalHeight, b.x + 180 + done, b.y + 67.5, wpart, 30);
+          done += wpart;
+        }
+      }
+      if (hand) ctx.drawImage(hand, b.x + 180 + g.arm, b.y + 52.5, 60, 50);
+      if (img) ctx.drawImage(img, b.x, b.y, b.w, b.h);
+      ctx.restore();
+    } else if (img) {
+      ctx.save();
+      if (flip) { ctx.translate(2 * (b.x + b.w / 2), 0); ctx.scale(-1, 1); }
+      ctx.drawImage(img, b.x, b.y, b.w, b.h);
+      ctx.restore();
+    }
+    if (window.__zyDebugBoxes) {
+      ctx.strokeStyle = '#f0f'; ctx.lineWidth = 1.5;
+      for (const R of ghostRects(g)) ctx.strokeRect(R.x, R.y, R.w, R.h);
+    }
+    ctx.restore();
+  }
+  // Area a ghost may cover in this level (for the Pixi bake canvas)
+  function ghostArea(g) {
+    const d = g.d, [w, h] = GHOST_SIZE[g.kind];
+    if (g.kind === 'krasue' || g.kind === 'krahang') return { x: d.minX - w, y: d.y - (d.amp || 30) - h / 2 - 30, w: d.maxX - d.minX + w * 2, h: h + (d.amp || 30) * 2 + 100 };
+    if (g.kind === 'jiangshi') return { x: d.minX - w, y: GROUND_Y - h - (d.hop || 90) - 40, w: d.maxX - d.minX + w * 2, h: h + (d.hop || 90) + 60 };
+    if (g.kind === 'nak') { const reach = d.armMax + 80; return d.faceLeft ? { x: g.x - w / 2 - reach, y: g.y - h - 40, w: w + reach + 10, h: h + 50 } : { x: g.x - w / 2 - 10, y: g.y - h - 40, w: w + reach + 10, h: h + 50 }; }
+    return { x: g.x - w / 2 - 20, y: g.y - h - 40, w: w + 40, h: h + 50 };
+  }
+
   function drawWalker() {
     if (!level.walker || !walkerState) return;
     const wk = level.walker;
@@ -4054,6 +4411,7 @@
     if (Art.get('obstacles/stall')) drawCanopies();
     drawSleeper();
     drawWalker();
+    for (const g of ghosts) drawGhost(g);
     drawTarget();
     drawFloorStuff();
     drawCoins();
@@ -4393,6 +4751,7 @@
     PX.pileCount = 0;
     if (level.bird) mk('bird', 170, 150, 'actorLayer');
     if (level.mom) mk('mom', 240, 270, 'actorLayer');
+    PX.ghostAreas = ghosts.map(g => { const a = ghostArea(g); mk('ghost' + g.i, a.w, a.h, 'actorLayer'); return a; });
     PX.canopies = level.obstacles.filter(o => o.style === 'awning').map((o, i) => ({ o, d: mk('canopy' + i, o.w + 40, 90, 'propsLayer') }));
     PX.windPill = mk('windPill', 230, 52, 'uiLayer');
     PX.windPillKey = '';
@@ -4694,6 +5053,12 @@
       }
     }
     if (PX.dyn.bird) bakeDyn(PX.dyn.bird, birdState.x - 85, birdState.y - 75, () => drawBird());
+    for (const g of ghosts) {
+      const d = PX.dyn['ghost' + g.i], a = PX.ghostAreas && PX.ghostAreas[g.i];
+      if (!d || !a) continue;
+      d.sp.visible = g.alpha > 0.03;
+      if (d.sp.visible) bakeDyn(d, a.x, a.y, () => drawGhost(g));
+    }
     if (PX.dyn.mom) {
       PX.dyn.mom.sp.visible = (momState.state !== 'hidden' || !!level.mom.fixedX) && !momUnderTarget();
       if (PX.dyn.mom.sp.visible) bakeDyn(PX.dyn.mom, momState.x - 120, GROUND_Y - 225, () => drawMom());
@@ -5276,14 +5641,24 @@
       const lv = lvls[pin.level - 1];
       if (lv) MAP_NODES[lv.id] = [pin.anchor[0] * 100, pin.anchor[1] * 100];
     }
+    // map page 3 (world 7 ghosts)
+    const mp3 = window.ART_MANIFEST.mapPage3;
+    if (mp3 && mp3.suggestedPins) {
+      const lv9 = LEVELS.filter(l => l.world === 9);
+      for (const pin of mp3.suggestedPins) {
+        const lv = lv9[pin.level - 1];
+        if (lv) MAP_NODES[lv.id] = [pin.anchor[0] * 100, pin.anchor[1] * 100];
+      }
+    }
   })();
   const MAP_PAGES = [
     { img: 'assets/Art/web/map-v2.jpg', worlds: [1, 2, 3, 4] },
     { img: 'assets/Art/web/map-v3.jpg', worlds: [5, 6, 7, 8] },
+    { img: 'assets/Art/web/map-v4.jpg', worlds: [9] },
   ];
-  const PIN_COLORS = { 1: 'yellow', 2: 'sky-blue', 3: 'pink-red', 4: 'lime-green', 5: 'orange', 6: 'purple', 7: 'teal', 8: 'lime-green' };
+  const PIN_COLORS = { 1: 'yellow', 2: 'sky-blue', 3: 'pink-red', 4: 'lime-green', 5: 'orange', 6: 'purple', 7: 'teal', 8: 'lime-green', 9: 'ghost' };
   let mapPage = 0;
-  const pageOfLevel = (i) => (LEVELS[i] && LEVELS[i].world >= 5 ? 1 : 0);
+  const pageOfLevel = (i) => { const w = LEVELS[i] && LEVELS[i].world; return w >= 9 ? 2 : w >= 5 ? 1 : 0; };
   let mapSelected = -1;
   function renderMapInfo(i) {
     const info = document.getElementById('mapInfo');
@@ -5366,6 +5741,7 @@
   }
 
   document.getElementById('btnLevels').addEventListener('click', openLevelsModal);
+  { const b = document.getElementById('btnSpecial'); if (b) b.addEventListener('click', (e) => { e.stopPropagation(); useSpecial(); }); }
   { const p = document.getElementById('btnMapPrev'), n = document.getElementById('btnMapNext');
     if (p) p.addEventListener('click', () => { SoundFX.click(); openLevelsModal(mapPage - 1); });
     if (n) n.addEventListener('click', () => { SoundFX.click(); openLevelsModal(mapPage + 1); }); }
@@ -5424,7 +5800,30 @@
   }
 
   if (/[?&]debug=1/.test(location.search)) {
-    window.__zy = { turb: () => turbState, peeAim: () => {
+    window.__zy = {
+    // test helper: play a level with the real game logic, faster than real time (no rendering)
+    // actions: [{at: seconds after load, a, p, special}] → {win, phase, throws, energy}
+    trialSeq: (i, actions, maxT = 14) => {
+      playingStarted = true;
+      loadLevel(i, false);
+      const steps = Math.round(maxT * 60);
+      let ai = 0;
+      for (let k = 0; k < steps; k++) {
+        const tl = time - levelLoadTime;
+        if (ai < actions.length && tl >= actions[ai].at && phase === 'aim' && !projectile) {
+          const A = actions[ai++];
+          angleDeg = A.a; powerPct = A.p;
+          if (A.special && level.special && specialLeft > 0) specialArmed = true;
+          startAction();
+        }
+        update(1 / 60);
+        if (phase === 'ended') break;
+      }
+      return { win: phase === 'ended' && playerEmotion === 'win', phase, done: ai, energy: energyLeft, sp: specialLeft };
+    },
+    ghosts: () => ghosts.map(g => ({ k: g.kind, x: Math.round(g.x), y: Math.round(g.y), stun: +g.stunT.toFixed(1), arm: Math.round(g.arm || 0), st: g.state, pose: g.pose, a: +g.alpha.toFixed(2) })),
+    boxes: (on) => { window.__zyDebugBoxes = on; },
+    turb: () => turbState, peeAim: () => {
       // test helper: best slider aim whose drop, launched now, lands in the bowl (wind / sway / drunk known)
       const t = level.target, hand = getHandPos(), pT = PROJECTILE_TYPES[curProjType()];
       let best = null;

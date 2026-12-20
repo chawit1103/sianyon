@@ -1295,3 +1295,12 @@ img.rotate-icon { width: 96px; height: 96px; object-fit: contain; }
 .map-arrow.hidden { display: none; }
 .map-arrow:active { transform: scale(0.92); }
 @media (max-height: 520px) { .map-arrow { width: 40px; height: 40px; } }
+
+/* World 7: talisman / banana special button beside the item chip */
+.special-chip { display: inline-flex; align-items: center; gap: 6px; padding: 6px 14px; border-radius: 999px;
+  border: 3px solid #1b1d24; background: #fff7d6; font: 800 15px Kanit, sans-serif; color: #1b1d24; cursor: pointer;
+  box-shadow: 0 3px 0 rgba(27, 29, 36, 0.35); pointer-events: auto; }
+.special-chip.armed { background: #facc15; transform: translateY(-2px); box-shadow: 0 0 0 4px rgba(250, 204, 21, 0.45), 0 3px 0 rgba(27, 29, 36, 0.35); }
+.special-chip:disabled { opacity: 0.45; cursor: default; }
+.special-chip.hidden { display: none; }
+@media (max-height: 520px) { .special-chip { padding: 3px 10px; font-size: 13px; } }

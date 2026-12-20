@@ -22,7 +22,11 @@ const Art = (() => {
   // art pack v3 scenes use the same name in levels.js and in assets/Art/scenes
   for (const n of ['home-night', 'pub-restroom', 'street-night', 'train', 'plane', 'classroom', 'meeting', 'canteen',
     'library', 'lift-lobby', 'beach', 'temple', 'songkran', 'floating-market', 'molam', 'toilet-stalls', 'birthday',
-    'carwash', 'rooftop', 'mothers-day']) SCENES[n] = n;
+    'carwash', 'rooftop', 'mothers-day',
+    // art pack v4 (world 7 ghosts)
+    'cemetery', 'abandoned-temple', 'haunted-field', 'canal-house', 'banana-grove']) SCENES[n] = n;
+  // boss night: the canal house with its deeper, mistier sky (mid + floor layers stay the same)
+  SCENES['canal-house-deep'] = { far: 'canal-house-deep', base: 'canal-house' };
   const ITEMS = {
     shirt: 'items/shirt', sock: 'items/sock', broom: 'items/broom', paper: 'items/paper', plush: 'items/bear',
     banana: 'items/banana', egg: 'items/egg', towel: 'items/towel', coin: 'items/coin', pork: 'items/pork',
@@ -31,6 +35,8 @@ const Art = (() => {
     coconut: 'items/coconut', satang: 'items/satang', waterballoon: 'items/waterballoon', banknote: 'items/banknote',
     garland: 'items/garland', tissue: 'items/tissue', cake: 'items/cake', sponge: 'items/sponge',
     wetshirt: 'items/wet-shirt', jasmine: 'items/jasmine-garland',
+    orangepeel: 'items/orange-peel', lunchbox: 'items/lunchbox', key: 'items/key', talisman: 'items/talisman',
+    bananabunch: 'items/banana-bunch',
   };
   const GOALS = {
     basket: 'goals/basket', trashBin: 'goals/bin', broomBin: 'goals/bucket', toybox: 'goals/box',
@@ -41,6 +47,8 @@ const Art = (() => {
     lift: 'goals/lift', beachbin: 'goals/beachbin', almsbowl: 'goals/almsbowl', boatbasket: 'goals/boatbasket',
     stage: 'goals/stage', stallgap: 'goals/stall-gap', roofbucket: 'goals/roofbucket', clothesline: 'goals/clothesline',
     momlap: 'goals/mom-lap',
+    ghostbin: 'goals/ghost-bin', pinto: 'goals/pinto', haybasket: 'goals/hay-basket', window2: 'goals/window2',
+    bananapit: 'goals2/banana-pit',
   };
   // Goals that have a separate front-lip image (drawn over things sinking into them)
   const GOAL_FRONTS = {
@@ -49,6 +57,8 @@ const Art = (() => {
     desk: 'goals/desk-front', penholder: 'goals/penholder-front', trayrack: 'goals/trayrack-front', bookcart: 'goals/bookcart-front',
     lift: 'goals/lift-front', beachbin: 'goals/beachbin-front', almsbowl: 'goals/almsbowl-front', stage: 'goals/stage-front',
     stallgap: 'goals/stall-gap-front', clothesline: 'goals/clothesline-front', momlap: 'goals/mom-lap-front',
+    ghostbin: 'goals/ghost-bin-front', pinto: 'goals/pinto-front', haybasket: 'goals/hay-basket-front',
+    window2: 'goals/window2-front', bananapit: 'goals2/banana-pit-front',
   };
   // Rim line relative to the level's target.y: v1 goals sit 10 units above it, the v2 goals on it
   const GOAL_RIM_DY = { urinal: 0, bush: 0 };
@@ -166,6 +176,7 @@ const Art = (() => {
   }
   function sceneIds(scene) {
     const s = SCENES[scene];
+    if (s && typeof s === 'object') return ['scenes/' + s.far + '-far', 'scenes/' + s.base + '-mid', 'scenes/' + s.base + '-floor'];
     return s ? ['scenes/' + s + '-far', 'scenes/' + s + '-mid', 'scenes/' + s + '-floor'] : [];
   }
   function sceneLayers(scene) {
