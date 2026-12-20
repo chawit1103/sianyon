@@ -95,6 +95,7 @@ const Art = (() => {
     }
   }
 
+  const retries = {};
   function load(id) {
     if (cache[id]) return cache[id].promise;
     const img = new Image();
@@ -107,9 +108,16 @@ const Art = (() => {
         listeners.forEach(fn => { try { fn(id); } catch (_) {} });
         res(true);
       };
-      img.onerror = () => { rec.done = true; console.warn('[เซียนโยน] missing art', id); res(false); };
+      img.onerror = () => {
+        rec.done = true; console.warn('[เซียนโยน] missing art', id); res(false);
+        // a dropped request (bad network, a site mid-update) should not leave a part missing for good:
+        // forget the failure so the next Art.get() asks again, a few times
+        const tries = (retries[id] || 0) + 1;
+        retries[id] = tries;
+        if (tries < 4) setTimeout(() => { if (cache[id] === rec) delete cache[id]; }, 1500 * tries);
+      };
     });
-    img.src = path(id);
+    img.src = path(id) + (retries[id] ? (path(id).includes('?') ? '&' : '?') + 'r=' + retries[id] : '');
     cache[id] = rec;
     return rec.promise;
   }

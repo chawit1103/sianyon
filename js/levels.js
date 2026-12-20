@@ -246,7 +246,7 @@ const LEVELS = [
   {
     id: 'pee-1', world: 4, scene: 'bathroom', mode: 'stream',
     title: 'ห้องน้ำที่บ้าน: ฉี่ให้ลงโถ',
-    hint: 'ลากถอยหลังเพื่อเล็ง ดึงพอแล้วจะเริ่มฉี่ ลากต่อเพื่อเลี้ยงสาย ปล่อยนิ้ว = หยุด เติมโถให้เต็มหลอด อย่าให้เลอะพื้นเกินไป!',
+    hint: 'กดค้างตรงจุดที่อยากให้ฉี่ไปตก แล้วเลื่อนนิ้วเลี้ยงสายตามโถ ปล่อยนิ้ว = หยุด เติมโถให้เต็มหลอด อย่าให้เลอะพื้นเกินไป!',
     projectile: 'water', energy: 100, drain: 20, playerX: 165,
     target: { type: 'toilet', x: 820, y: 520, w: 120, h: 90, label: 'โถส้วม' },
     defaultAngle: 30, defaultPower: 50,
@@ -521,7 +521,7 @@ const LEVELS = [
   {
     id: 'p2-1', world: 8, scene: 'home-night', mode: 'stream',
     title: 'เมากลับบ้าน: ฉี่ลงโถตัวเอง',
-    hint: 'เมาแล้วตัวเซ เส้นเล็งแกว่งเอง! จับจังหวะแล้วกดค้างฉี่ตอนเล็งตรงโถ',
+    hint: 'เมาแล้วตัวเซ เส้นเล็งแกว่งเอง! กดค้างที่โถแล้วเลี้ยงนิ้วตามให้ทัน',
     projectile: 'water', energy: 100, drain: 20, playerX: 165, drunk: { amp: 7, speed: 1.4 },
     target: { type: 'toilet', x: 820, y: 520, w: 120, h: 90, label: 'โถส้วม' },
     defaultAngle: 30, defaultPower: 50,

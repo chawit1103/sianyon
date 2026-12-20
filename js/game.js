@@ -307,6 +307,7 @@
     setItemIcon(projIcon, curProjType());
     projName.textContent = pType.name;
     hintChip.textContent = level.hint;
+    canvas.style.cursor = level.mode === 'stream' ? 'crosshair' : '';
     btnGo.textContent = 'GO';
     btnGo.classList.remove('stop');
     btnGo.disabled = false;
@@ -2565,7 +2566,11 @@
         const nk = Art.neck(bodyId);
         const nx = bx - bw / 2 + nk[0] * bw, ny = by - bh + nk[1] * bh;
         const head = Art.get(won ? 'adults/seller2' : 'adults/seller1');
-        if (head) ctx.drawImage(head, nx - 25, ny - 46, 50, 50 * (head.naturalHeight / head.naturalWidth));
+        // head in proportion to the shoulders, chin resting on the neck (head art: chin at ~83% height)
+        if (head) {
+          const hw = bw * 0.58, hh = hw * (head.naturalHeight / head.naturalWidth);
+          ctx.drawImage(head, nx - hw * 0.47, ny + bh * 0.13 - hh * 0.83, hw, hh);
+        }
       }
     }
     // Toilet / bucket: pee level rises in the bowl
@@ -5055,10 +5060,45 @@
     btnGo.classList.remove('stop');
   }
 
+  // ---- Stream levels: "hose" aiming — point where the pee should land, hold to pee ----
+  function clientToWorld(cx, cy) {
+    const r = canvas.getBoundingClientRect();
+    return { x: (cx - r.left - viewOffsetX) / viewScale, y: (cy - r.top - viewOffsetY) / viewScale };
+  }
+  function aimStreamAt(cx, cy) {
+    const w = clientToWorld(cx, cy);
+    const hand = getHandPos();
+    const pT = PROJECTILE_TYPES[curProjType()];
+    const g = pT.gravity || 920;
+    const dx = Math.max(40, w.x - (hand.x + 6));
+    const up = hand.y - w.y; // + = point above the hand
+    // lob a little above the straight line to the point, then find the speed that passes through it
+    const direct = (Math.atan2(up, dx) * 180) / Math.PI;
+    const ang = Math.max(8, Math.min(78, direct + 22));
+    const r = (ang * Math.PI) / 180;
+    const denom = 2 * Math.cos(r) ** 2 * (dx * Math.tan(r) - up);
+    let v = denom > 0 ? Math.sqrt((g * dx * dx) / denom) : pT.maxSpeed;
+    let pw = (v / (pT.maxSpeed * 0.92)) * 100;
+    angleDeg = ang;
+    powerPct = Math.max(15, Math.min(100, pw));
+    angleSlider.value = Math.round(angleDeg);
+    powerSlider.value = Math.round(powerPct);
+    syncSliderLabels();
+  }
   canvas.addEventListener('pointerdown', (e) => {
     if (!playingStarted) return;
     if (phase !== 'aim' && phase !== 'streaming') return;
     if (pull.active) return;
+    if (level.mode === 'stream') {
+      SoundFX.unlock();
+      pull.active = true; pull.id = e.pointerId; pull.stream = true;
+      pull.sx = pull.cx = e.clientX; pull.sy = pull.cy = e.clientY; pull.valid = false;
+      try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+      tutorialSeen = true;
+      aimStreamAt(e.clientX, e.clientY);
+      startStream();
+      return;
+    }
     SoundFX.unlock();
     pull.active = true;
     pull.id = e.pointerId;
@@ -5071,6 +5111,15 @@
     // stream levels: pressing alone does not pee — it starts once the player has pulled back to aim
   });
   canvas.addEventListener('pointermove', (e) => {
+    if (level && level.mode === 'stream' && playingStarted) {
+      // mouse hover also moves the aim (preview); a held finger/mouse steers the stream
+      if ((pull.active && e.pointerId === pull.id) || (!pull.active && e.pointerType === 'mouse' && phase === 'aim')) {
+        const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : null;
+        const last = evs && evs.length ? evs[evs.length - 1] : e;
+        aimStreamAt(last.clientX, last.clientY);
+      }
+      return;
+    }
     if (!pull.active || e.pointerId !== pull.id) return;
     // use every queued mouse/touch sample so fast drags do not skip and feel sticky
     const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : null;
@@ -5078,12 +5127,11 @@
     pull.cx = last.clientX;
     pull.cy = last.clientY;
     updatePullAim();
-    if (level.mode === 'stream' && pull.valid && phase === 'aim') startStream();
   });
   function endPull(cancelled) {
     if (!pull.active) return;
     pull.active = false;
-    if (level.mode === 'stream') { stopStream(); return; }
+    if (level.mode === 'stream' || pull.stream) { pull.stream = false; stopStream(); return; }
     if (!cancelled && pull.valid && phase === 'aim') {
       SoundFX.release(pull.power);
       releaseKick = 1;
